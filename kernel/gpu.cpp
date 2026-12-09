@@ -13,11 +13,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <initializer_list>
 #include <map>
 #include <mutex>
 #include <new>
+#include <unordered_map>
 
 #include "gpu_link.h"
 #include "iosurface.h"
@@ -57,9 +59,17 @@ constexpr uint32_t kRgfxSelectorMap = 1;
 constexpr uint32_t kRgfxSelFeatures = 3;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
+constexpr uint32_t kRgfxSelSubmit = 0x105;
 constexpr uint32_t kRgfxSelWaitCompletions = 0x107;
 constexpr uint32_t kRgfxSelSurfaceBlock = 0x109;
 constexpr uint32_t kRgfxSelDeviceInfo = 0x10b;
+// Wire constants for RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN (reims_graphics_wire.h).
+constexpr uint32_t kRgfxCmdHeapTextureSizeAndAlign = 0x218;
+constexpr uint32_t kRgfxEvtSizeAndAlign = 1027;
+constexpr size_t kHeapTextureDescOffset = 24;  // sizeof(RgfxMsgHeader) + sizeof(uint64_t obj_id)
+constexpr size_t kHeapTextureDescBytes = 48;   // sizeof(RgfxTextureDescriptor)
+constexpr size_t kHeapTextureQueryBytes = kHeapTextureDescOffset + kHeapTextureDescBytes;
+constexpr size_t kSizeAndAlignReplyBytes = 40; // RgfxMsgHeader(16) + status(4) + pad(4) + size(8) + align(8)
 constexpr uint32_t kRgfxWireVersion = 3;
 constexpr uint64_t kRgfxAllocationsOffset = 4ull << 20;
 constexpr uint32_t kRgfxContextObjIdShift = 40;
@@ -180,6 +190,58 @@ uint32_t g_generation = 0;        // bumped at the client's end: a connection of
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
+// Per-process two-generation bounded cache for HEAP_TEXTURE_SIZE_AND_ALIGN queries.
+using SizeDescKey = std::array<uint8_t, kHeapTextureDescBytes>;
+using SizeReply = std::array<uint8_t, kSizeAndAlignReplyBytes>;
+struct SizeDescHash {
+  size_t operator()(const SizeDescKey& k) const {
+    uint64_t h = 1469598103934665603ull;
+    for (uint8_t b : k) {
+      h ^= b;
+      h *= 1099511628211ull;
+    }
+    return static_cast<size_t>(h);
+  }
+};
+constexpr size_t kSizeCacheGenMax = 8192;
+std::mutex g_size_cache_lock;
+std::unordered_map<SizeDescKey, SizeReply, SizeDescHash> g_size_cache_cur, g_size_cache_prev;
+
+void clear_size_cache() {
+  std::lock_guard<std::mutex> hold(g_size_cache_lock);
+  g_size_cache_cur.clear();
+  g_size_cache_prev.clear();
+}
+
+bool lookup_size_cache(const SizeDescKey& key, SizeReply* out_val) {
+  std::lock_guard<std::mutex> hold(g_size_cache_lock);
+  auto it = g_size_cache_cur.find(key);
+  if (it != g_size_cache_cur.end()) {
+    *out_val = it->second;
+    return true;
+  }
+  auto pit = g_size_cache_prev.find(key);
+  if (pit == g_size_cache_prev.end()) return false;
+  *out_val = pit->second;
+  g_size_cache_prev.erase(pit);
+  if (g_size_cache_cur.size() >= kSizeCacheGenMax) {
+    g_size_cache_prev = std::move(g_size_cache_cur);
+    g_size_cache_cur.clear();
+  }
+  g_size_cache_cur.emplace(key, *out_val);
+  return true;
+}
+
+void store_size_cache(const SizeDescKey& key, const SizeReply& val) {
+  std::lock_guard<std::mutex> hold(g_size_cache_lock);
+  if (g_size_cache_cur.count(key)) return;
+  if (g_size_cache_cur.size() >= kSizeCacheGenMax) {
+    g_size_cache_prev = std::move(g_size_cache_cur);
+    g_size_cache_cur.clear();
+  }
+  g_size_cache_cur.emplace(key, val);
+}
+
 int dial() {
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
@@ -294,6 +356,7 @@ void end_client() {
   g_client = g_key = 0;
   g_blocks.clear();
   g_generation++;
+  clear_size_cache();
 }
 
 // The shared events' ports no process holds any more, which the host has yet to hear of
@@ -363,6 +426,26 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
       g_blocks.erase(it);
     }
   }
+  bool is_size_query = false;
+  SizeDescKey size_key{};
+  if (op == gpulink::kMethod && selector == kRgfxSelSubmit &&
+      (in.empty() || (in.size() == 1 && in[0] == 0)) && out.size() == 1 &&
+      struct_in.size() == kHeapTextureQueryBytes) {
+    uint32_t msg_type = 0, msg_size = 0;
+    memcpy(&msg_type, struct_in.data(), sizeof msg_type);
+    memcpy(&msg_size, struct_in.data() + 4, sizeof msg_size);
+    if (msg_type == kRgfxCmdHeapTextureSizeAndAlign && msg_size == kHeapTextureQueryBytes) {
+      is_size_query = true;
+      memcpy(size_key.data(), struct_in.data() + kHeapTextureDescOffset, kHeapTextureDescBytes);
+      SizeReply cached{};
+      if (lookup_size_cache(size_key, &cached)) {
+        out[0] = 0;
+        const size_t n = std::min<size_t>(cached.size(), struct_out_max);
+        struct_out.assign(cached.begin(), cached.begin() + static_cast<ptrdiff_t>(n));
+        return 0;
+      }
+    }
+  }
   uint32_t generation = 0;
   int fd = take_connection(&generation);
   if (fd < 0) return kIOReturnNotReady;
@@ -386,6 +469,17 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   for (size_t i = 0; i < out.size(); ++i) out[i] = rp.out[i];
   if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
   if (rp.result != 0) return rp.result;
+  if (is_size_query && struct_out.size() >= kSizeAndAlignReplyBytes) {
+    uint32_t reply_type = 0, reply_status = 1;
+    memcpy(&reply_type, struct_out.data(), sizeof reply_type);
+    memcpy(&reply_status, struct_out.data() + 16, sizeof reply_status);
+    if (reply_type == kRgfxEvtSizeAndAlign && reply_status == 0) {
+      SizeReply val{};
+      memcpy(val.data(), struct_out.data(), val.size());
+      memset(val.data() + 8, 0, sizeof(uint64_t));  // clear seqno in cached template
+      store_size_cache(size_key, val);
+    }
+  }
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;
@@ -519,6 +613,9 @@ void reset_after_fork() {
   new (&g_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   new (&g_ram_lock) std::mutex();
+  new (&g_size_cache_lock) std::mutex();
+  new (&g_size_cache_cur) std::unordered_map<SizeDescKey, SizeReply, SizeDescHash>();
+  new (&g_size_cache_prev) std::unordered_map<SizeDescKey, SizeReply, SizeDescHash>();
   if (g_host.empty()) {
     g_slot = -1;  // the parent's, by its pid in the table
   } else {
