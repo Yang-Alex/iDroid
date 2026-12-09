@@ -237,19 +237,29 @@ static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
 
-// The layer's frame rate goes with the next transaction where it changed (g_lock held). The
-// call is Android 11's, looked up: this library loads from 10.
+// The layer's frame rate goes with the next transaction where it changed (g_lock held).
+// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
+// iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
 static void set_rate(ASurfaceTransaction* t) {
-  static void (*set)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
+  static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
+  static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
   static int looked;
   if (!looked) {
     looked = 1;
-    set = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))dlsym(RTLD_DEFAULT,
-                                                                                 "ASurfaceTransaction_setFrameRate");
+    set_strategy = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t))
+        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRateWithChangeStrategy");
+    set_compat = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))
+        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
-  if (!set || !g_layer || g_rate == g_rate_set) return;
-  set(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
-  g_rate_set = g_rate;
+  if (!g_layer || g_rate == g_rate_set) return;
+  if (set_strategy) {
+    set_strategy(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+                 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
+    g_rate_set = g_rate;
+  } else if (set_compat) {
+    set_compat(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    g_rate_set = g_rate;
+  }
 }
 
 static void send_released(int fd, uint32_t seq) {
