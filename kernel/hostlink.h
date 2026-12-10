@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The host's end of the device's panel. The phone has a display and a touch sensor wired
 // to the SoC; here both end at a TCP socket on the loopback interface, where host programs
 // (the Android app showing the screen, a tool beside it) take the frames the framebuffer

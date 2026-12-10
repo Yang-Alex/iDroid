@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds the guest test programs (arm64e, iOS SDK) into build/guest.
 set -e
 cd "$(dirname "$0")/.."

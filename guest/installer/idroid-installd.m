@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The app installer: puts the apps the Android side unpacked from IPA files into iOS.
 //
 // The app (app/src/.../Installer.java) unpacks an IPA's Payload/ into the inbox,

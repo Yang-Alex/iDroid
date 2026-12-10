@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds the Android app (app/) into build/apk/idroid.apk with the SDK's command line
 # tools (no Gradle). The app carries ikernel (build/android/ikernel, scripts/build.sh) as
 # a native library: the one place in a package an app may execute a file from.

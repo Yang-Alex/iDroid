@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // fwprep prepares the iOS firmware for iDroid: from the IPSW's members the app downloaded
 // (app/src/.../FirmwareDownload.java) to the root ikernel boots. It is the one place each
 // step is done, on the device and on a computer alike:

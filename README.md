@@ -439,13 +439,35 @@ of system calls and MIG routines taken from the tables in Apple's open-source XN
 `gpu/bundle/compat/` declares a few calls and records as those sources give them, and
 names one class of the firmware's IOGPU framework, for the link.
 
-`gpu/patches/` holds changes to reims-vgpu and metal2vulkan, which are their authors'
-under the GNU GPL (version 2 or later) or LGPL (version 3 or later); the patches carry
-those licenses.
-
 The Android robot in the app's icon and boot picture is reproduced or modified from work
 created and shared by Google and used according to terms described in the
 [Creative Commons 3.0 Attribution License](https://creativecommons.org/licenses/by/3.0/).
 The apple is the project's own drawing.
 
-No license has been chosen for this repository yet.
+## License
+
+Copyright (C) 2026 the iDroid authors (each commit's author, in the git history).
+
+iDroid is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version ([LICENSE](LICENSE)). It is
+distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. Each source
+file names its license on its first line (`SPDX-License-Identifier`).
+
+As section 7(e) of the GPL allows, the license grants no rights under trademark law to
+the name "iDroid" or to the project's picture: a changed version takes a name and an icon
+of its own ([TRADEMARKS.md](TRADEMARKS.md)).
+
+Other people's work in the repository and in the app stays under its own license:
+
+- `gpu/patches/` holds changes to reims-vgpu and metal2vulkan, which are their authors'
+  under the GNU GPL (version 2 or later) or LGPL (version 3 or later); the patches, and
+  `gpu/bundle/compat/` that the bundle's build uses, carry those licenses
+  (`GPL-2.0-or-later OR LGPL-3.0-or-later`). The app carries the two built from their
+  sources at the commits `scripts/gpu-sources.sh` pins, with these patches.
+- `tools/fwprep/aea/` is blacktop's, under the MIT license
+  ([its LICENSE](tools/fwprep/aea/LICENSE)).
+
+Contributions are under the license of the files they change, signed off under the
+Developer Certificate of Origin: [CONTRIBUTING.md](CONTRIBUTING.md).

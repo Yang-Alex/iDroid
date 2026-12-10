@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
 #   scripts/build-gpu.sh [lib] [bundle] [host] [record]     (default: lib bundle host)
 #

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Mach memory entries (named memory objects) shared between processes: each is a backing
 // file in /.ikernel-shm/mem-<id> whose metadata sits in the shared arena. Exports
 // of existing MAP_SHARED files retain their actual file object and offset; a

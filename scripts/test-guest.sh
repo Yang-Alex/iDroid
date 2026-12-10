@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Runs the guest tests that check themselves (each prints "done" when everything held) on
 # the device, one ikernel per test, and the host-side tests. Needs scripts/build.sh and
 # scripts/build-guest.sh to have run. Stops a system booted with scripts/boot.sh; with

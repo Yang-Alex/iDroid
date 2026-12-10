@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Development boot with hardware rendering: iOS from /data/local/tmp/idroid as adb's shell
 # user, as scripts/boot.sh boots it, with the GPU's host (gpu-host, build/gpu) beside it.
 #   scripts/boot-gpu.sh [ikernel options]       the system with --gpu on gpu-host's socket
