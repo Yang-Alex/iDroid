@@ -8,11 +8,15 @@ namespace idroid::vm {
 
 inline constexpr uint64_t kPage = 0x4000;
 inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
-inline constexpr uint64_t kGuestHi = 0x1000000000ull;   // 64 GiB: includes the commpages
+inline constexpr uint64_t kGuestHi = 0x2000000000ull;   // 128 GiB: sparse VA, not committed RAM
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
-inline constexpr uint64_t kNestingStart = 0xFC0000000ull;  // nothing is allocated above
+// The original commpage/nesting area remains fixed at63–64 GiB, now an interior
+// hole. Keep it reserved as well as the final1 GiB at the expanded VA ceiling.
+inline constexpr uint64_t kCommpageAreaLo = 0xFC0000000ull;
+inline constexpr uint64_t kCommpageAreaHi = 0x1000000000ull;
+inline constexpr uint64_t kNestingStart = 0x1FC0000000ull;
 // iOS user ranges (CONFIG_MAP_RANGES): allocations tagged with a heap VM tag
 // (malloc's small/large/tiny/..., IOSurface, CoreGraphics, ...) go to the heap range;
 // everything else to the default range. vm.malloc_ranges reports the holes.
@@ -27,6 +31,12 @@ inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
 inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < kGuestHi; }
 inline bool range_in_guest(uint64_t a, uint64_t len) {
   return a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a;
+}
+// Read access to commpages is valid, but guest mapping/protection/unmapping
+// requests must never replace their permanent reservation.
+inline bool range_allocatable(uint64_t a, uint64_t len) {
+  if (!range_in_guest(a, len) || a >= kNestingStart || len > kNestingStart - a) return false;
+  return !(a < kCommpageAreaHi && a + len > kCommpageAreaLo);
 }
 
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
@@ -61,6 +71,9 @@ void release(uint64_t addr, uint64_t len);
 // (ANYWHERE 0x1, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot);
 int protect(uint64_t addr, uint64_t size, int prot);
+// Failure-only native mapping diagnostics, shared by Mach and BSD protect paths.
+// Does not change errno or the failed syscall's result.
+void report_protect_failure(uint64_t addr, uint64_t size, int prot, int error);
 int deallocate(uint64_t addr, uint64_t size);
 
 // Writes n bytes over executable guest code and leaves the pages readable and executable.

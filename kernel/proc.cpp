@@ -34,6 +34,7 @@ extern char g_exe_path[1024];
 
 namespace idroid::proc {
 const char* g_guest_env[16];
+char g_guest_env_only[256];
 int g_nguest_env = 0;
 const char* g_panel_env = nullptr;
 namespace {
@@ -104,12 +105,12 @@ Proc* by_host_pid(int32_t hp) {
 
 // Copies a NULL-terminated guest string array into the host heap.
 // True when --only names this program (or is not given).
-bool only_matches(const char* gpath) {
-  if (!g_log_only[0]) return true;
+static bool filter_matches(const char* filter, const char* gpath) {
+  if (!filter[0]) return true;
   const char* base = strrchr(gpath, '/');
   base = base ? base + 1 : gpath;
   size_t n = strlen(base);
-  for (const char* p = g_log_only; *p;) {
+  for (const char* p = filter; *p;) {
     const char* e = strchr(p, ',');
     size_t len = e ? static_cast<size_t>(e - p) : strlen(p);
     if (len == n && strncmp(p, base, n) == 0) return true;
@@ -117,6 +118,8 @@ bool only_matches(const char* gpath) {
   }
   return false;
 }
+
+bool only_matches(const char* gpath) { return filter_matches(g_guest_env_only, gpath); }
 
 // The strings added to a program's environment, into `out` (room for 17): the --guest-env
 // ones, or none of them when --only names other programs (some daemons do not survive a
@@ -138,6 +141,95 @@ char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra
   for (size_t i = 0; i < n; ++i) r[i] = strdup(reinterpret_cast<const char*>(v[i]));
   for (int i = 0; i < nextra; ++i) r[n + i] = strdup(extra[i]);
   return r;
+}
+
+constexpr const char kCameraBridge[] = "/private/var/idroid/iDroidCameraBridge.dylib";
+constexpr const char kSafariDiagnostics[] = "/private/var/idroid/iDroidSafariDiagnostics.dylib";
+constexpr const char kInsertLibraries[] = "DYLD_INSERT_LIBRARIES=";
+
+void free_strings(char** strings) {
+  if (!strings) return;
+  for (char** p = strings; *p; ++p) free(*p);
+  free(strings);
+}
+
+// Copies envp while scoping our injected libraries to their exact executables. An inherited entry
+// must be removed from helpers before dyld loads it (the constructor's bundle-ID
+// check alone would still load UIKit into every child). Other libraries keep order.
+char** camera_exec_environment(const char* const* source, int count, bool inject,
+                               const char* diagnostic_library = nullptr) {
+  const char* library = inject ? kCameraBridge : diagnostic_library;
+  inject = library != nullptr;
+  const size_t library_length = library ? strlen(library) : 0;
+  char** result = static_cast<char**>(calloc(static_cast<size_t>(count) + 2, sizeof(char*)));
+  if (!result) return nullptr;
+  int used = 0;
+  bool injected = false;
+  for (int i = 0; i < count; ++i) {
+    const char* item = source[i];
+    if (strncmp(item, kInsertLibraries, sizeof kInsertLibraries - 1) != 0) {
+      result[used] = strdup(item);
+      if (!result[used]) { free_strings(result); return nullptr; }
+      ++used;
+      continue;
+    }
+    size_t length = strlen(item);
+    if (length > SIZE_MAX - library_length - 2) { free_strings(result); return nullptr; }
+    char* rewritten = static_cast<char*>(malloc(length + library_length + 2));
+    if (!rewritten) { free_strings(result); return nullptr; }
+    memcpy(rewritten, kInsertLibraries, sizeof kInsertLibraries - 1);
+    size_t output = sizeof kInsertLibraries - 1;
+    bool have_library = false, removed = false;
+    const char* value = item + sizeof kInsertLibraries - 1;
+    for (const char* p = value; *p;) {
+      const char* end = strchr(p, ':');
+      size_t n = end ? static_cast<size_t>(end - p) : strlen(p);
+      if ((n == sizeof kCameraBridge - 1 && memcmp(p, kCameraBridge, n) == 0) ||
+          (n == sizeof kSafariDiagnostics - 1 && memcmp(p, kSafariDiagnostics, n) == 0)) {
+        removed = true;
+      } else if (n) {
+        if (have_library) rewritten[output++] = ':';
+        memcpy(rewritten + output, p, n);
+        output += n;
+        have_library = true;
+      }
+      if (!end) break;
+      p = end + 1;
+    }
+    if (!removed && !(inject && !injected)) {
+      // Leave unrelated variables byte-for-byte unchanged, including empty
+      // components and duplicate DYLD variables supplied by the caller.
+      memcpy(rewritten, item, length + 1);
+      result[used++] = rewritten;
+      continue;
+    }
+    if (inject && !injected) {
+      if (have_library) rewritten[output++] = ':';
+      memcpy(rewritten + output, library, library_length);
+      output += library_length;
+      have_library = true;
+      injected = true;
+    }
+    rewritten[output] = 0;
+    if (have_library || !removed) result[used++] = rewritten;
+    else free(rewritten);  // Only our inherited entry remained: remove the variable.
+  }
+  if (inject && !injected) {
+    result[used] = static_cast<char*>(malloc(sizeof kInsertLibraries + library_length));
+    if (!result[used]) { free_strings(result); return nullptr; }
+    memcpy(result[used], kInsertLibraries, sizeof kInsertLibraries - 1);
+    memcpy(result[used] + sizeof kInsertLibraries - 1, library, library_length + 1);
+  }
+  // calloc leaves the terminator even when an inherited variable was removed.
+  return result;
+}
+
+[[noreturn]] void exec_out_of_memory(char** argv, char** envp) {
+  free_strings(argv);
+  free_strings(envp);
+  logf("ikernel: cannot copy executable arguments/environment: out of memory");
+  on_exit(127 << 8);
+  _exit(127);
 }
 
 const int kSigMap[][2] = {  // Darwin, Linux (those that differ)
@@ -222,10 +314,24 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   int argc = 0, nenv = 0;
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
+  char bridge_host[path::kMax];
+  bool camera_bridge = strcmp(path_buf, "/Applications/Camera.app/Camera") == 0 &&
+      path::resolve(kCameraBridge, true, bridge_host) == 0 && access(bridge_host, R_OK) == 0;
+  bool safari_diagnostics = false;
+  if (strcmp(path_buf, "/Applications/MobileSafari.app/MobileSafari") == 0 && only_matches(path_buf)) {
+    for (int i = 0; i < g_nguest_env; ++i)
+      if (!strcmp(g_guest_env[i], "IDROID_SAFARI_DIAGNOSTICS=1")) safari_diagnostics = true;
+    safari_diagnostics = safari_diagnostics &&
+        path::resolve(kSafariDiagnostics, true, bridge_host) == 0 && access(bridge_host, R_OK) == 0;
+  }
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
-  for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
-  for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  char** envp = camera_exec_environment(envp_in, nenv, camera_bridge,
+                                       safari_diagnostics ? kSafariDiagnostics : nullptr);
+  if (!argv || !envp) exec_out_of_memory(argv, envp);
+  for (int i = 0; i < argc; ++i) {
+    argv[i] = strdup(argv_in[i]);
+    if (!argv[i]) exec_out_of_memory(argv, envp);
+  }
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
@@ -259,7 +365,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
   if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
-  probes_enable(only_matches(path_buf));
+  probes_enable(filter_matches(g_log_only, path_buf));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
   th->host_tid = static_cast<int32_t>(gettid());
@@ -621,17 +727,26 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+bool thread_identity(Cred* out) {
+  if (!assumed()) return false;
+  *out = t_cred;
+  return true;
+}
+
 int assume_identity(uint32_t uid, uint32_t gid) {
-  constexpr uint32_t kNone = 0xffffffffu;
-  if (uid == kNone && gid == kNone) {  // back to the process's (XNU: only when assuming one)
+  // XNU kern_settid checks the process's privilege, even when reverting a thread
+  // whose assumed identity is unprivileged. KAUTH_UID_NONE alone requests that
+  // revert: gid is ignored (callers need not pass KAUTH_GID_NONE as well).
+  if (self().cred.euid != 0) return d::EPERM_;
+  if (uid == kNoIdentity) {  // back to the process's (XNU: only when assuming one)
     if (!assumed()) return d::EPERM_;
     t_assumed_by = 0;
     return 0;
   }
-  if (assumed() || self().cred.euid != 0) return d::EPERM_;  // no nesting; superuser only
+  if (assumed()) return d::EPERM_;  // no nesting
   t_cred = self().cred;
-  if (uid != kNone) t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
-  if (gid != kNone) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
+  t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
+  if (gid != kNoIdentity) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
   t_assumed_by = self().pid;
   return 0;
 }

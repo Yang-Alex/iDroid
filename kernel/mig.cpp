@@ -349,13 +349,16 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_semaphore_destroy:
       // (task) semaphore: a port descriptor
-      n = r.simple(rq.nports ? static_cast<int>(threads::semaphore_destroy(rq.ports[0])) : KERN_INVALID_ARGUMENT);
+      n = r.simple(kind == Kobj::kTask && rq.nports ?
+          ipc::semaphore_destroy(static_cast<int>(rq.kobj_data), rq.ports[0]) : KERN_INVALID_ARGUMENT);
       return 0;
     case gen::MIG_semaphore_create: {
       // policy, value
       // The new right is the caller's only one: hand it over (MOVE_SEND).
-      uint32_t name = threads::semaphore_create(arg<int32_t>(rq, 4)), disp = MACH_MSG_TYPE_MOVE_SEND;
-      n = r.ports(&name, &disp, 1);
+      uint32_t name = 0, disp = MACH_MSG_TYPE_MOVE_SEND;
+      int kr = kind == Kobj::kTask ? ipc::semaphore_create(static_cast<int>(rq.kobj_data),
+          arg<int32_t>(rq, 0), arg<int32_t>(rq, 4), &name) : KERN_INVALID_ARGUMENT;
+      n = kr ? r.simple(kr) : r.ports(&name, &disp, 1);
       return 0;
     }
     case gen::MIG_mach_vm_allocate: {
@@ -591,6 +594,20 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t name = arg<uint32_t>(rq, 0), disp = arg<uint32_t>(rq, 4);
       if (static_cast<int>(rq.kobj_data) != ipc::current_task()) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
       n = r.ports(&name, &disp, 1);
+      return 0;
+    }
+    case gen::MIG_mach_port_get_refs: {
+      // mach_port.defs: NDR, name:u32, right:u32 -> RetCode, refs:u32.
+      // This namespace belongs to the destination task, not an arbitrary host.
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT); return 0;
+      }
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 40) {
+        n = r.simple(-304); return 0; // MIG_BAD_ARGUMENTS
+      }
+      uint32_t refs = 0;
+      int kr = ipc::port_get_refs(arg<uint32_t>(rq, 0), arg<uint32_t>(rq, 4), &refs);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &refs, sizeof refs);
       return 0;
     }
     case gen::MIG_mach_vm_read: {

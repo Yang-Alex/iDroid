@@ -40,6 +40,9 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.Chmod(filepath.Join(v, "keybags"), 0o700); err != nil {
 		return err
 	}
+	if err := ensureOfflineDictationInventory(root); err != nil {
+		return err
+	}
 	localtime := filepath.Join(v, "db/timezone/localtime")
 	os.Remove(localtime)
 	if err := os.Symlink("/usr/share/zoneinfo/UTC", localtime); err != nil {

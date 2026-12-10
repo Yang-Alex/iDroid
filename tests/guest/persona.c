@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 
 kern_return_t mach_voucher_attr_command(mach_voucher_t, mach_voucher_attr_key_t, mach_voucher_attr_command_t,
                                         mach_voucher_attr_content_t, mach_voucher_attr_content_size_t,
@@ -84,12 +85,12 @@ int main(void) {
   printf("unwrap as another class: %s\n", kr2 ? "refused" : "accepted");
   bad += kr2 == 0;
 
-  // Nobody is in a sandbox container: the path comes back empty, not untouched.
+  // No kernel container association: fail without inventing an empty URL.
   char path[1024];
   memset(path, 0xEE, sizeof path);
   int sr = sandbox_container_path_for_pid(getpid(), path, sizeof path);
-  printf("sandbox container path: %d, '%s'\n", sr, path[0] == (char)0xEE ? "<not written>" : path);
-  bad += sr != 0 || path[0] != 0;
+  printf("sandbox container path: %d errno %d, '%s'\n", sr, errno, path[0] == (char)0xEE ? "<not written>" : path);
+  bad += sr != -1 || errno != ENOENT || path[0] != (char)0xEE;
 
   // sandbox_check with no operation asks whether a process is sandboxed. This program has
   // no profile and launchd has none; nothing is denied (profiles are not evaluated). Once

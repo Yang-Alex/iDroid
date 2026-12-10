@@ -56,6 +56,138 @@ Besides what the top-level README lists:
 The build needs no firmware: the private IOGPU framework the bundle links against is
 `gpu/bundle/compat/IOGPU.framework/IOGPU.tbd`, a stub naming the one class it takes.
 
+### Framebuffer fetch on devices without the feedback-loop extension
+
+`VK_KHR_dynamic_rendering_local_read` does not rename or imply
+`VK_EXT_attachment_feedback_loop_layout`. Where the latter is absent, the runtime reads
+`[[color(n)]]` from ordered snapshots rather than sampling an active attachment. For an
+`RGB10A8_2P_XR10` target this includes a separate `R8Unorm` snapshot of the alpha plane,
+not just its RGB image. Both snapshots are refreshed after earlier draws; the existing
+within-one-draw framebuffer-fetch precision limitation remains.
+
+Alpha snapshots use up to 1,024 private descriptors past the 65,536 resource-ID entries
+of the second-plane array, without consuming guest texture IDs. Their descriptors and
+views retire with their texture and are reused only after pending work has completed.
+The optional second-plane capability accounts for these descriptors in the device's
+Vulkan limits; an unavailable snapshot slot is a reported draw limitation. Devices with
+the feedback-loop extension keep their existing live-plane path. Arrayed alpha fetches
+remain unsupported.
+
+
+### XR10 compute storage writes
+
+On devices without the feedback-loop extension, `float` texture slots can write
+one-level, single-layer 2D `RGB10A8_2P_XR10` textures and same-format views when both
+Vulkan formats support formatless storage writes. Read-write slots additionally
+require both formats' formatless storage-read support. The shader converts RGB values to Metal's XR10
+codes and writes alpha to its separate R8 image under the same bounds/null guard.
+Storage loads decode the RGB codes and read all eight alpha bits; out-of-bounds
+loads return zero. This adds no image conversion pass or frame copy. Argument-buffer
+storage accesses and other shapes remain limitations; two-plane hardware blend gaps
+remain separate. The existing live-alpha layout on feedback-loop devices is unchanged.
+
+The storage array reserves indices 65,536–131,071 for alpha; private mip-level runs
+start at 131,072. Its descriptor binding therefore needs 196,608 storage images, and
+the aggregate storage-image limit is 262,144. Actual layout support is checked during
+device creation. On the Honor Magic 8 Pro's Adreno 840, the isolated pixel probe passed
+RGB bytes, alpha, signed/HDR/NaN/tie inputs, bounds, 32 distinct ordered alpha writes,
+parent/view/nested-view aliasing, storage read-modify-write with 32 distinct alpha
+predecessors and unchanged RGBA32Float storage values; ten 1920×1080 stores measured
+0.202 ms GPU time per dispatch (2.588 ms total commit/wait in the read-write probe).
+
+`gpu/tests/xr10-storage/` builds the isolated Android probe, which creates only its own
+temporary Vulkan resources. It takes the compiled `check.metal` metallib as its sole
+argument. This is a pixel/throughput result, not a claim about full iOS frame latency.
+
+### PF500 IOSurface sampling
+
+`YCBCR8_420_2P` (500) over plane 0 of an actual `420f` / `420v` IOSurface reads its
+R8 luma and RG8 chroma at their real offsets and pitches, using the real range and
+supported matrix. It converts each reconstructed texel before bilinear interpolation.
+Integer coefficients retain explicit signed 16-bit decoding; bounds are planned before
+alpha analysis, preserving Metal's out-of-bounds `(0,0,0,1)`. Unsupported matrices and
+other plane/format combinations retain their existing refusals.
+
+The independent `gpu/tests/ycbcr420/` comparison against real Metal IOSurfaces passed
+eight range/matrix cases on Adreno 840: reads/nearest were exact; bilinear differences
+were at most 0.001635 under the explicit 1/512 bound. This removes the measured PF500
+constructor gap.
+
+Photos' separate half-width rendering came from reusing PF550's advertised two-byte
+SPI size for physical RGB-plane copies. The shape cache now uses its actual four-byte
+RGB word while keeping the SPI answer unchanged: a 1170-pixel row copies all 4680
+bytes instead of only 2340 bytes (585 PF554 pixels). Host layout regressions and the
+independent full-size XR10 render probe passed; the actual Adreno Photos screen now
+spans the full width.
+
+The guest's public and private raster-order-group queries, including
+`supportsRasterOrderGroupsColorAttachment`, use the host's enabled pixel-interlock
+answer. The IOGPU base's inherited color-attachment answer was incorrectly YES on
+the measured Adreno device even while both other queries were NO.
+The corrected guest answered NO to all three queries and passed the measured GPU
+cold boot and Photos launch without a CA environment workaround.
+
+The startup capability report comes from the enabled Vulkan feature of that same
+host launch. `CA_DISABLE_INPLACE_SHADERS=1` alone did not prevent every cold-boot
+inplace pipeline selection and is not used as a compatibility workaround.
+
+The runtime now makes the requested render-pass form ready without waiting for
+an unused alternative form. An explicit prewarm still prepares both, and later
+requests retain distinct compatible pipeline handles. Two authored on-device
+concurrency tests cover first use, opposite forms and reuse on Adreno 840. They
+ran with the test's explicit unvalidated mode because this device lacks the
+Khronos validation layer; no validation-layer coverage is claimed.
+
+Successful driver pipeline creation also marks a cache generation dirty. A
+background checkpoint becomes due after ten seconds, waits for a quiet creation
+interval, and atomically writes the bounded cache without doing filesystem work
+on the drawing thread. Unwritten generations survive a failed checkpoint for
+retry. Pixel regressions for XR10 storage, converted YCbCr, full-resolution
+render/copy, and guest Metal integration passed against this runtime. These
+checks do not establish a general application frame rate.
+
+Fragment outputs whose masks select no stored format channel are omitted from
+Vulkan's output interface, except where alpha-to-coverage needs color 0. Their
+original types remain in the compiled artifact for Metal ABI checks, including
+precompiled linking; framebuffer reads and shader memory effects remain. This
+lets Safari's XR10 source-over pipeline use its one writable target while its
+auxiliary targets stay untouched. The physical dual-source limit is unchanged
+([Vulkan's static output-location rule](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDraw.html#VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239)).
+The artifact/semantics versions are 626/2429 (runtime 2600), so earlier compiled shader artifacts
+are rebuilt on first use.
+
+The exact 554/115/55 reference retains masked targets and all 16 atomic
+increments, with XR10 colors within one code. The R32Float auxiliary target also
+supports an alpha-only mask: that format has no stored alpha. Dual-source
+validation checks the highest live output location, including sparse locations.
+
+The disjoint shared-buffer/counter write-back failure is repaired by retaining
+translator-proven buffer byte windows in render commands. Unknown windows and
+explicit resource declarations remain conservative; negative proven offsets are
+preserved. The same-build whole-buffer control still reproduces the old sentinel,
+while the bounded-window candidate passes shared/separate counter and legal
+negative-offset checks on the Adreno. This does not establish every alias pattern.
+
+The observed PF550 RGB/alpha destination-over equation (source factor
+OneMinusDestinationAlpha, destination One, Add) now reads the real ordered R8
+alpha attachment. It requires an enabled Vulkan rasterization-order color feature,
+single sampling, an input-capable actual attachment and a physical alpha slot below
+4; unsupported paths remain explicit refusals. It does not advertise Metal pixel
+interlock/ROG. Forty-eight real Metal/Adreno cases preserve padding and atomic
+counts, and twenty overlapping scenes distinguish live reads from stale-alpha
+snapshots. All RGB channels differ by at most one code. Twelve cases differ by
+one alpha byte because R8 quantizes each fragment while Metal can retain tile
+precision. The strict original test therefore retains exit 101; its threshold was
+not widened, and the static precision note does not define a universal error bound.
+
+Runtime host tests: 279 passed, 0 failed, 2 ignored; strict translator/runtime
+clippy passed. The first full translator run reports 2612 passed, 4 failed,
+18 ignored. One obsolete rejection expectation was corrected and separately
+passed; the other three failures are the pre-existing missing-LLVM fixtures and
+stale golden table. The 771 LLVM-dependent assembler fixtures remain unvalidated.
+The installed normal APK is awaiting the user's desktop/Photos gesture validation;
+these native tests do not establish whole-app stability or frame rate.
+
 ## In the app
 
 `scripts/build-apk.sh` puts what `scripts/build-gpu.sh` built into the package: the host,

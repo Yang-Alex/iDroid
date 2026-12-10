@@ -10,19 +10,192 @@
 #include <android/surface_control.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
+#include <linux/sync_file.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "../../kernel/display_link.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
+
+// Explicit debug capture only. No file IO, fence query or worker exists without the marker
+// checked by DisplayLink at startup. Transactions may share a present fence: analysis must
+// deduplicate signal times, not count callbacks as displayed frames. No pixels are read.
+enum { kTraceQueue = 512, kTraceRows = 4096, kTraceFences = 64 };
+struct PresentRow {
+  uint32_t generation, seq;
+  int64_t submitted_ns, callback_ns, latch_ns, present_ns;
+  int status, error;  // 1 valid; 0 unsupported; -1 error; -2 timeout; -3 invalid timestamp
+  int release_fence_valid, release_poll_return, release_poll_errno;  // return -2: no poll
+  int64_t release_poll_start_ns, release_poll_end_ns, release_done_ns;
+};
+struct PresentWork { struct PresentRow row; int fence; };
+struct PresentTrace {
+  char* path;
+  struct PresentWork queue[kTraceQueue];
+  struct PresentRow rows[kTraceRows];
+  unsigned head, count, recorded, submitted, callbacks, dropped, truncated;
+  int stop, finished;
+  int64_t started_ns, stop_ns;
+};
+static pthread_mutex_t g_trace_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_trace_cond = PTHREAD_COND_INITIALIZER;
+static struct PresentTrace* g_trace;  // one debug session per process; never freed under callbacks
+static int g_trace_on;
+
+static int64_t monotonic_ns(void) {
+  struct timespec t;
+  if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
+  return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+// Called on the separate diagnostic worker, never on the display/callback threads.
+// Linux SYNC_IOC_FILE_INFO reports dma-fence CLOCK_MONOTONIC signal timestamps. A merged
+// sync_file is complete at the latest successful component. No callback-time fallback.
+static void present_signal(struct PresentWork* work, int stopping) {
+  struct PresentRow* row = &work->row;
+  if (work->fence < 0) { row->status = 0; return; }
+  struct pollfd p = {work->fence, POLLIN, 0};
+  int polled;
+  do { polled = poll(&p, 1, stopping ? 0 : 1000); } while (polled < 0 && errno == EINTR);
+  if (polled <= 0) {
+    row->status = polled == 0 ? -2 : -1;
+    row->error = polled < 0 ? errno : 0;
+  } else {
+    struct sync_fence_info fences[kTraceFences] = {0};
+    struct sync_file_info info = {0};
+    if (ioctl(work->fence, SYNC_IOC_FILE_INFO, &info) < 0) {
+      row->status = -1; row->error = errno;
+    } else if (!info.num_fences || info.num_fences > kTraceFences || info.status != 1) {
+      row->status = -1; row->error = EPROTO;
+    } else {
+      info.sync_fence_info = (uint64_t)(uintptr_t)fences;
+      if (ioctl(work->fence, SYNC_IOC_FILE_INFO, &info) < 0) {
+        row->status = -1; row->error = errno;
+      } else if (!info.num_fences || info.num_fences > kTraceFences || info.status != 1) {
+        row->status = -1; row->error = EPROTO;
+      } else {
+        row->status = 1;
+        for (unsigned i = 0; i < info.num_fences; ++i) {
+          if (fences[i].status != 1 || !fences[i].timestamp_ns || fences[i].timestamp_ns > INT64_MAX) {
+            row->status = -1; row->error = EPROTO; break;
+          }
+          if ((int64_t)fences[i].timestamp_ns > row->present_ns)
+            row->present_ns = (int64_t)fences[i].timestamp_ns;
+        }
+        int64_t now = monotonic_ns();
+        if (row->status == 1 && (row->present_ns < row->submitted_ns || !now || row->present_ns > now))
+          row->status = -3;
+      }
+    }
+  }
+  close(work->fence);
+  if (row->status != 1) row->present_ns = 0;
+}
+
+static void trace_stop_locked(void) {
+  if (g_trace && !g_trace->stop) {
+    g_trace->stop = 1;
+    g_trace->stop_ns = monotonic_ns();
+    __atomic_store_n(&g_trace_on, 0, __ATOMIC_RELAXED);
+    pthread_cond_signal(&g_trace_cond);
+  }
+}
+
+static void* present_worker(void* arg) {
+  struct PresentTrace* trace = arg;
+  for (;;) {
+    pthread_mutex_lock(&g_trace_lock);
+    int64_t now = monotonic_ns();
+    if (now - trace->started_ns >= 120000000000LL || trace->recorded == kTraceRows)
+      trace_stop_locked();
+    if (!trace->count) {
+      if (trace->stop && (trace->callbacks >= trace->submitted || now - trace->stop_ns >= 2000000000LL)) {
+        trace->finished = 1;
+        pthread_mutex_unlock(&g_trace_lock);
+        break;
+      }
+      struct timespec wake;
+      clock_gettime(CLOCK_REALTIME, &wake);  // timeout scheduling only; not a measured timestamp
+      ++wake.tv_sec;
+      pthread_cond_timedwait(&g_trace_cond, &g_trace_lock, &wake);
+      pthread_mutex_unlock(&g_trace_lock);
+      continue;
+    }
+    struct PresentWork work = trace->queue[trace->head];
+    trace->head = (trace->head + 1) % kTraceQueue;
+    --trace->count;
+    int stopping = trace->stop;
+    pthread_mutex_unlock(&g_trace_lock);
+    present_signal(&work, stopping);
+    if (trace->recorded < kTraceRows) trace->rows[trace->recorded++] = work.row;
+    else ++trace->truncated;
+  }
+  // Bounded dump only after stop/timeout/capacity. Surface destruction merely signals it.
+  FILE* out = fopen(trace->path, "w");
+  if (out) {
+    fprintf(out, "# idroid-present-v1 clock=CLOCK_MONOTONIC started_ns=%lld stopped_ns=%lld capacity_limited=%d submitted=%u callbacks=%u rows=%u queue_dropped=%u truncated=%u pending=%u\n",
+            (long long)trace->started_ns, (long long)trace->stop_ns, trace->recorded == kTraceRows,
+            trace->submitted, trace->callbacks, trace->recorded, trace->dropped, trace->truncated,
+            trace->submitted > trace->callbacks ? trace->submitted - trace->callbacks : 0);
+    fprintf(out, "generation,seq,submitted_ns,callback_ns,latch_ns,present_ns,status,error,release_fence_valid,release_poll_start_ns,release_poll_end_ns,release_poll_return,release_poll_errno,release_done_ns\n");
+    for (unsigned i = 0; i < trace->recorded; ++i) {
+      const struct PresentRow* r = &trace->rows[i];
+      fprintf(out, "%u,%u,%lld,%lld,%lld,%lld,%d,%d,%d,%lld,%lld,%d,%d,%lld\n", r->generation, r->seq,
+              (long long)r->submitted_ns, (long long)r->callback_ns, (long long)r->latch_ns,
+              (long long)r->present_ns, r->status, r->error, r->release_fence_valid,
+              (long long)r->release_poll_start_ns, (long long)r->release_poll_end_ns,
+              r->release_poll_return, r->release_poll_errno, (long long)r->release_done_ns);
+    }
+    fprintf(out, "# complete=1\n");
+    fclose(out);
+  }
+  return NULL;
+}
+
+static int trace_submit(int64_t* submitted_ns) {
+  if (!__atomic_load_n(&g_trace_on, __ATOMIC_RELAXED)) return 0;
+  pthread_mutex_lock(&g_trace_lock);
+  int active = g_trace && !g_trace->stop;
+  if (active) { ++g_trace->submitted; *submitted_ns = monotonic_ns(); }
+  pthread_mutex_unlock(&g_trace_lock);
+  return active;
+}
+
+static struct PresentWork trace_begin(uint32_t generation, uint32_t seq, int64_t submitted_ns,
+                                      int64_t callback_ns, ASurfaceTransactionStats* stats) {
+  struct PresentWork work = {0};
+  work.row = (struct PresentRow){.generation = generation, .seq = seq,
+    .submitted_ns = submitted_ns, .callback_ns = callback_ns,
+    .latch_ns = ASurfaceTransactionStats_getLatchTime(stats), .release_poll_return = -2};
+  work.fence = ASurfaceTransactionStats_getPresentFenceFd(stats);
+  return work;
+}
+
+static void trace_complete(struct PresentWork work) {
+  pthread_mutex_lock(&g_trace_lock);
+  if (g_trace && !g_trace->finished) {
+    ++g_trace->callbacks;
+    if (g_trace->count < kTraceQueue) {
+      g_trace->queue[(g_trace->head + g_trace->count++) % kTraceQueue] = work;
+      work.fence = -1;
+    } else ++g_trace->dropped;
+    pthread_cond_signal(&g_trace_cond);
+  }
+  pthread_mutex_unlock(&g_trace_lock);
+  if (work.fence >= 0) close(work.fence);
+}
 
 enum { kBuffers = 16 };
 struct Buffer {
@@ -95,14 +268,31 @@ struct Shown {
   uint32_t replaced_seq;
   int replaced;
   struct Layer* layer;  // held
+  int trace;
+  uint32_t seq;
+  int64_t submitted_ns;
 };
 
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   struct Shown* shown = context;
+  const int64_t callback_ns = shown->trace ? monotonic_ns() : 0;
+  struct PresentWork trace = {0};
+  if (shown->trace)
+    trace = trace_begin(shown->generation, shown->seq, shown->submitted_ns, callback_ns, stats);
   int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
   if (fence >= 0) {
     struct pollfd p = {fence, POLLIN, 0};
-    poll(&p, 1, 1000);
+    if (shown->trace) {
+      trace.row.release_fence_valid = 1;
+      trace.row.release_poll_start_ns = monotonic_ns();
+    }
+    // Preserve the original one-shot wait and release behavior, including timeout/error.
+    const int result = poll(&p, 1, 1000);
+    if (shown->trace) {
+      trace.row.release_poll_errno = result < 0 ? errno : 0;
+      trace.row.release_poll_return = result;
+      trace.row.release_poll_end_ns = monotonic_ns();
+    }
     close(fence);
   }
   pthread_mutex_lock(&g_lock);
@@ -110,6 +300,12 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     send_released(g_client, shown->replaced_seq);
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
+  if (shown->trace) {
+    trace.row.release_done_ns = monotonic_ns();  // after the original release decision and lock
+    // Enqueue only diagnostics after the existing release operation. callback_ns is
+    // still the true entry time; present_ns comes solely from the owned present fence.
+    trace_complete(trace);
+  }
   free(shown);
 }
 
@@ -141,6 +337,10 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     shown->replaced = g_on_screen;
     shown->replaced_seq = g_on_screen_seq;
     shown->layer = g_layer;
+    shown->seq = seq;
+    // Hidden boot/geometry transactions do not count as visible presentation samples.
+    if (g_shown && g_alpha > 0 && g_width > 0 && g_height > 0)
+      shown->trace = trace_submit(&shown->submitted_ns);
     ++g_layer->holds;
     ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     g_on_screen = 1;
@@ -263,6 +463,11 @@ static void* listen_main(void* arg) {
 // The surface the layer lies on (null: none), from the panel's view.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface) {
   (void)cls;
+  if (!surface && __atomic_load_n(&g_trace_on, __ATOMIC_RELAXED)) {
+    pthread_mutex_lock(&g_trace_lock);
+    trace_stop_locked();
+    pthread_mutex_unlock(&g_trace_lock);
+  }
   pthread_mutex_lock(&g_lock);
   if (g_layer) layer_drop(g_layer);
   if (g_window) ANativeWindow_release(g_window);
@@ -289,6 +494,29 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     pthread_attr_destroy(&attr);
   }
   pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_startDiagnostics(JNIEnv* env, jclass cls, jstring path) {
+  (void)cls;
+  if (!path) return;
+  const char* chars = (*env)->GetStringUTFChars(env, path, NULL);
+  if (!chars) return;
+  pthread_mutex_lock(&g_trace_lock);
+  if (!g_trace) {
+    struct PresentTrace* trace = calloc(1, sizeof *trace);
+    if (trace) {
+      trace->path = strdup(chars);
+      trace->started_ns = monotonic_ns();
+      pthread_t thread;
+      if (trace->path && trace->started_ns && pthread_create(&thread, NULL, present_worker, trace) == 0) {
+        g_trace = trace;
+        pthread_detach(thread);
+        __atomic_store_n(&g_trace_on, 1, __ATOMIC_RELAXED);
+      } else { free(trace->path); free(trace); }
+    }
+  }
+  pthread_mutex_unlock(&g_trace_lock);
+  (*env)->ReleaseStringUTFChars(env, path, chars);
 }
 
 // How many pictures a second the host sends at most.

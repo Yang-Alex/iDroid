@@ -44,6 +44,8 @@ func main() {
 		err = decryptCmd(os.Args[2:])
 	case "job":
 		err = jobCmd(os.Args[2:])
+	case "graphics-caps":
+		err = graphicsCapsCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -62,6 +64,7 @@ func usage() {
        fwprep cache [-from SRC | -patch-only] DIR
        fwprep registry DEVICETREE OUT.bin
        fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR`)
+       fwprep job -root DIR
+       fwprep graphics-caps -root DIR`)
 	os.Exit(2)
 }

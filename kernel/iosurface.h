@@ -22,7 +22,7 @@ struct Plane {
 
 // The creation properties that decide a surface's layout (0: derive it).
 struct Props {
-  uint64_t width, height, bytes_per_row, alloc_size;
+  uint64_t width, height, bytes_per_row, alloc_size, offset;
   uint32_t pixel_format, plane_count, cache_mode;
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;

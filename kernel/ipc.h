@@ -49,6 +49,13 @@ void kobject_destroy(uint32_t name);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
 
+// Semaphore ownership and pin acquisition are atomic with namespace lookup.
+int semaphore_create(int owner, int32_t policy, int32_t value, uint32_t* name);
+int semaphore_destroy(int owner, uint32_t name);
+int semaphore_acquire(uint32_t name, uint64_t* handle, int* pid);
+// Called after releasing the semaphore lock, validating port and generation again.
+void semaphore_reclaim(uint32_t port, uint64_t handle);
+
 // mach_msg return codes.
 enum : uint32_t {
   MACH_MSG_SUCCESS = 0,
@@ -84,6 +91,7 @@ int port_move_member(uint32_t member, uint32_t after);   // after = 0: remove fr
 int port_insert_member(uint32_t name, uint32_t pset);
 int port_extract_member(uint32_t name, uint32_t pset);
 int port_type(uint32_t name, uint32_t* type);
+int port_get_refs(uint32_t name, uint32_t right, uint32_t* refs);
 int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint32_t notify,
                               uint32_t disposition, uint32_t* previous);
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);

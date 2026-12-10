@@ -1,24 +1,33 @@
 #include "memobj.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <iterator>
 
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
 #include "proc.h"
 #include "shm.h"
+#include "signals.h"
 #include "vm.h"
 
 namespace idroid::memobj {
@@ -34,6 +43,9 @@ struct Entry {
   int32_t owner;   // host pid of the process that made it
   int32_t ports;   // kernel-object ports naming it (and 1 while it is being made)
   uint64_t size;
+  bool external;    // an already-shared file: never detach its existing aliases
+  uint64_t generation;
+  uint64_t device, inode, file_offset;
 };
 
 constexpr int kEntries = 4096;
@@ -44,10 +56,157 @@ struct Table {
   shm::Lock lock;
   int32_t used;        // entries in use
   int32_t collect_at;  // collect when `used` reaches this
+  uint64_t generation;
+  char fd_service[108];
   Entry entries[kEntries];
 };
 
 Table* g;
+
+// Android cannot pin a file with a hard link, or reopen another process's memfd
+// through /proc. A namespace-local native process holds exported file objects and
+// passes descriptors with SCM_RIGHTS. It has no guest code/state transitions and
+// dies with the initial ikernel process, whose lifetime owns this namespace.
+enum : uint32_t { kFdPut = 1, kFdGet = 2, kFdDrop = 3 };
+struct FdRequest { uint32_t operation, index; uint64_t generation; };
+
+ssize_t send_descriptor(int socket, const void* bytes, size_t length, int fd) {
+  iovec io{const_cast<void*>(bytes), length};
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+  msghdr message{};
+  message.msg_iov = &io; message.msg_iovlen = 1;
+  if (fd >= 0) {
+    message.msg_control = control; message.msg_controllen = sizeof control;
+    cmsghdr* c = CMSG_FIRSTHDR(&message);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  }
+  ssize_t result;
+  do { result = sendmsg(socket, &message, MSG_NOSIGNAL); } while (result < 0 && errno == EINTR);
+  return result;
+}
+
+ssize_t receive_descriptor(int socket, void* bytes, size_t length, int* descriptor) {
+  iovec io{bytes, length};
+  alignas(cmsghdr) char control[CMSG_SPACE(4 * sizeof(int))] = {};
+  msghdr message{};
+  message.msg_iov = &io; message.msg_iovlen = 1;
+  message.msg_control = control; message.msg_controllen = sizeof control;
+  ssize_t result;
+  do { result = recvmsg(socket, &message, MSG_CMSG_CLOEXEC); } while (result < 0 && errno == EINTR);
+  *descriptor = -1;
+  for (cmsghdr* c = CMSG_FIRSTHDR(&message); result >= 0 && c; c = CMSG_NXTHDR(&message, c)) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) continue;
+    size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
+    for (size_t i = 0; i < count; ++i) {
+      if (*descriptor < 0 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) *descriptor = fds[i];
+      else close(fds[i]);
+    }
+  }
+  if (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) { errno = EINVAL; return -1; }
+  return result;
+}
+
+socklen_t fd_service_address(sockaddr_un* address) {
+  memset(address, 0, sizeof *address);
+  address->sun_family = AF_UNIX;
+  size_t length = strlen(g->fd_service);
+  memcpy(address->sun_path + 1, g->fd_service, length);
+  return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + length);
+}
+
+void fd_service_loop(int listener, pid_t parent) {
+  if (getppid() != parent) _exit(0);
+  prctl(PR_SET_NAME, "iDroid-memfd", 0, 0, 0);
+  sigset_t signals;
+  sigemptyset(&signals); sigaddset(&signals, kDumpSignal); sigaddset(&signals, kSuspendSignal);
+  sigprocmask(SIG_BLOCK, &signals, nullptr);
+  for (int fd = 0; fd <= kLogFd; ++fd) if (fd != listener) close(fd);
+  int stored[kEntries];
+  uint64_t generations[kEntries] = {};
+  std::fill(std::begin(stored), std::end(stored), -1);
+  while (true) {
+    // PDEATHSIG is tied to the creating Linux thread, not its process. A thread
+    // ending reparents us to another thread in the same TGID; only namespace
+    // process exit changes getppid(). Poll also bounds idle teardown latency.
+    if (getppid() != parent) _exit(0);
+    pollfd readiness{listener, POLLIN, 0};
+    int ready = poll(&readiness, 1, 100);
+    if (getppid() != parent) _exit(0);
+    if (ready < 0) { if (errno == EINTR) continue; _exit(1); }
+    if (!ready) continue;
+    if (!(readiness.revents & POLLIN)) _exit(1);
+    int socket = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    if (socket < 0) { if (errno == EINTR) continue; _exit(1); }
+    timeval limit{2, 0};
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
+    ucred credentials{}; socklen_t size = sizeof credentials;
+    if (getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0 || credentials.uid != getuid()) {
+      close(socket); continue;
+    }
+    FdRequest request{}; int received = -1, outgoing = -1, error = 0;
+    ssize_t got = receive_descriptor(socket, &request, sizeof request, &received);
+    if (got != sizeof request || !request.index || request.index >= kEntries || !request.generation) error = EINVAL;
+    else if (request.operation == kFdPut && received >= 0) {
+      if (stored[request.index] >= 0) close(stored[request.index]);
+      stored[request.index] = received; received = -1;
+      generations[request.index] = request.generation;
+    } else if (request.operation == kFdGet && generations[request.index] == request.generation && stored[request.index] >= 0) {
+      outgoing = stored[request.index];
+    } else if (request.operation == kFdDrop) {
+      if (generations[request.index] == request.generation && stored[request.index] >= 0) {
+        close(stored[request.index]); stored[request.index] = -1; generations[request.index] = 0;
+      }
+    } else error = ENOENT;
+    if (received >= 0) close(received);
+    (void)send_descriptor(socket, &error, sizeof error, error ? -1 : outgoing);
+    close(socket);
+  }
+}
+
+void start_fd_service() {
+  if (g->fd_service[0]) return;
+  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (listener < 0) return;
+  snprintf(g->fd_service, sizeof g->fd_service - 1, "idroid-mem-%d", getpid());
+  sockaddr_un address{};
+  socklen_t length = fd_service_address(&address);
+  if (bind(listener, reinterpret_cast<sockaddr*>(&address), length) != 0 || listen(listener, 64) != 0) {
+    close(listener); g->fd_service[0] = 0; return;
+  }
+  pid_t parent = getpid(), child = ::fork();
+  if (!child) fd_service_loop(listener, parent);
+  close(listener);
+  if (child < 0) g->fd_service[0] = 0;
+  else ILOG(kVm, "memory-entry fd service host pid %d", child);
+}
+
+int fd_service(uint32_t operation, uint32_t index, uint64_t generation, int send_fd = -1) {
+  if (!g->fd_service[0]) { errno = ENOTSUP; return -1; }
+  int socket = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (socket < 0) return -1;
+  timeval limit{2, 0};
+  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
+  sockaddr_un address{};
+  socklen_t length = fd_service_address(&address);
+  FdRequest request{operation, index, generation};
+  int error = 0, received = -1;
+  bool ok = connect(socket, reinterpret_cast<sockaddr*>(&address), length) == 0 &&
+      send_descriptor(socket, &request, sizeof request, send_fd) == sizeof request &&
+      receive_descriptor(socket, &error, sizeof error, &received) == sizeof error && !error;
+  int saved = error ? error : errno;
+  close(socket);
+  if (!ok || (operation == kFdGet && received < 0)) {
+    if (received >= 0) close(received);
+    errno = saved ? saved : EIO; return -1;
+  }
+  if (operation == kFdGet) return received;
+  if (received >= 0) close(received);
+  return 0;
+}
 
 // Per-process cache of memory-entry mappings and write-protected CoW snapshot ranges.
 // Protected by an async-signal-safe spinlock that is NEVER held across guest memory
@@ -154,6 +313,7 @@ int fd_for(int i, bool rdonly = false) {
     e = g->entries[i];
   }
   if (!e.used) return -1;
+  if (e.external) return fd_service(kFdGet, i, e.generation);
   char p[path::kMax + 64];
   file_of(i, p, sizeof p);
   int fd = open(p, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
@@ -164,6 +324,12 @@ int fd_for(int i, bool rdonly = false) {
 // Frees entry i: its file goes; pages still mapped somewhere stay with those mappings.
 // Lock held.
 void free_entry(int i) {
+  if (g->entries[i].external) {
+    (void)fd_service(kFdDrop, i, g->entries[i].generation);
+    g->entries[i].used = false;
+    g->used--;
+    return;
+  }
   char p[path::kMax + 64];
   file_of(i, p, sizeof p);
   unlink(p);
@@ -180,6 +346,32 @@ void collect() {
   static thread_local char chunk[64 << 10];
   static thread_local char line[1024];
   bool complete = true;
+  // External objects retain their original inode, not a mem-<id> pathname.
+  // Sort once per collection; each VMA lookup is logarithmic, not entries*VMAs.
+  struct FileRef { uint64_t device, inode; int index; };
+  static FileRef files[kEntries];
+  int nfiles = 0;
+  for (int i = 1; i < kEntries; ++i)
+    if (g->entries[i].used && g->entries[i].external)
+      files[nfiles++] = {g->entries[i].device, g->entries[i].inode, i};
+  auto less = [](const FileRef& a, const FileRef& b) {
+    return a.device < b.device || (a.device == b.device && a.inode < b.inode);
+  };
+  std::sort(files, files + nfiles, less);
+  auto note_mapping = [&](const char* record) {
+    if (const char* m = strstr(record, "/.ikernel-shm/mem-")) {
+      int id = atoi(m + strlen("/.ikernel-shm/mem-"));
+      if (id > 0 && id < kEntries) mapped[id] = true;
+    }
+    if (!nfiles) return;
+    unsigned major = 0, minor = 0;
+    unsigned long long inode = 0;
+    if (sscanf(record, "%*s %*s %*s %x:%x %llu", &major, &minor, &inode) != 3) return;
+    FileRef key{static_cast<uint64_t>(makedev(major, minor)), inode, 0};
+    for (auto* f = std::lower_bound(files, files + nfiles, key, less);
+         f != files + nfiles && f->device == key.device && f->inode == key.inode; ++f)
+      mapped[f->index] = true;
+  };
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
     snprintf(p, sizeof p, "/proc/%d/maps", pids[k]);
@@ -199,18 +391,12 @@ void collect() {
         }
         line[ll] = 0;
         ll = 0;
-        if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
-          int id = atoi(m + strlen("/.ikernel-shm/mem-"));
-          if (id > 0 && id < kEntries) mapped[id] = true;
-        }
+        note_mapping(line);
       }
     }
     if (ll > 0) {
       line[ll] = 0;
-      if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
-        int id = atoi(m + strlen("/.ikernel-shm/mem-"));
-        if (id > 0 && id < kEntries) mapped[id] = true;
-      }
+      note_mapping(line);
     }
     close(fd);
   }
@@ -238,7 +424,9 @@ bool retain(int i, bool* is_immutable = nullptr) {
 
 uint32_t port_for(int i) { return ipc::kobject_port(mig::Kobj::kMemEntry, static_cast<uint64_t>(i)); }
 
-int new_backing(uint64_t len, int* index, bool immutable) {
+int new_backing(uint64_t len, int* index, bool immutable, int external_fd = -1, uint64_t file_offset = 0) {
+  struct stat external{};
+  if (external_fd >= 0 && fstat(external_fd, &external) != 0) return -1;
   int idx;
   {
     shm::Hold h(g->lock);
@@ -248,7 +436,11 @@ int new_backing(uint64_t len, int* index, bool immutable) {
     for (int pass = 0; pass < 2 && idx < 0; ++pass) {
       for (int i = 1; i < kEntries; ++i)
         if (!g->entries[i].used) {
-          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, len};
+          Entry e{};
+          e.used = true; e.immutable = immutable; e.owner = getpid(); e.ports = 1; e.size = len;
+          e.external = external_fd >= 0; e.generation = ++g->generation;
+          e.device = external.st_dev; e.inode = external.st_ino; e.file_offset = file_offset;
+          g->entries[i] = e;
           idx = i;
           break;
         }
@@ -258,17 +450,28 @@ int new_backing(uint64_t len, int* index, bool immutable) {
   }
   if (idx < 0) {
     logf("ikernel: out of memory entries");
+    errno = ENOMEM;
     return -1;
+  }
+  if (external_fd >= 0) {
+    int fd = -1;
+    if (fd_service(kFdPut, idx, g->entries[idx].generation, external_fd) == 0)
+      fd = fcntl(external_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) { shm::Hold h(g->lock); free_entry(idx); return -1; }
+    *index = idx;
+    return fd;
   }
   char p[path::kMax + 64];
   mkdir(path::shm_dir(), 0777);
   file_of(idx, p, sizeof p);
   int fd = open(p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(len)) != 0) {
+    int error = errno;
     logf("ikernel: memory entry %d of %llu bytes: %s", idx, (unsigned long long)len, strerror(errno));
     if (fd >= 0) close(fd);
     shm::Hold h(g->lock);
     free_entry(idx);
+    errno = error;
     return -1;
   }
   *index = idx;
@@ -309,6 +512,7 @@ void safe_copy_from_guest(void* dst, uint64_t src, uint64_t len, int log_idx) {
 // One line of /proc/self/maps: the host mapping containing an address.
 struct MapInfo {
   uint64_t lo, hi, offset;
+  uint64_t device, inode;
   int prot;
   bool shared;
   char path[path::kMax];
@@ -328,13 +532,14 @@ bool map_info(uint64_t addr, MapInfo* out) {
     ll = 0;
     unsigned long long lo = 0, hi = 0, off = 0;
     char perms[8] = {};
-    int pos = 0;
-    if (sscanf(line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4) return;
+    int pos = 0; unsigned major = 0, minor = 0; unsigned long long inode = 0;
+    if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu%n", &lo, &hi, perms, &off, &major, &minor, &inode, &pos) < 7) return;
     if (lo > addr) { past = true; return; }
     if (addr >= lo && addr < hi) {
       out->lo = lo;
       out->hi = hi;
       out->offset = off;
+      out->device = makedev(major, minor); out->inode = inode;
       out->prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
                   (perms[2] == 'x' ? PROT_EXEC : 0);
       out->shared = perms[3] == 's';
@@ -356,6 +561,97 @@ bool map_info(uint64_t addr, MapInfo* out) {
   if (!found && !past && ll > 0) parse_line();
   close(fd);
   return found;
+}
+
+// Pin the actual shared file, including an unlinked file whose descriptor is
+// still open here. Never replace a live shared mapping with a copied object.
+int fd_of_mapping(const MapInfo& mapping) {
+  auto matches = [&](int fd) {
+    struct stat st{};
+    return fd >= 0 && fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_dev) == mapping.device &&
+        static_cast<uint64_t>(st.st_ino) == mapping.inode &&
+        (!(mapping.prot & PROT_WRITE) || (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR);
+  };
+  {
+    shm::Hold hold(g->lock);
+    for (int i = 1; i < kEntries; ++i) {
+      const Entry& e = g->entries[i];
+      if (!e.used || !e.external || e.device != mapping.device || e.inode != mapping.inode) continue;
+      int fd = fd_service(kFdGet, i, e.generation);
+      if (matches(fd)) return fd;
+      if (fd >= 0) close(fd);
+    }
+  }
+  if (mapping.path[0] == '/') {
+    int fd = open(mapping.path, ((mapping.prot & PROT_WRITE) ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+    if (matches(fd)) return fd;
+    if (fd >= 0) close(fd);
+  }
+  if (DIR* directory = opendir("/proc/self/fd")) {
+    int found = -1;
+    while (dirent* entry = readdir(directory)) {
+      char* end = nullptr;
+      long fd = strtol(entry->d_name, &end, 10);
+      if (*end || fd < 0 || fd > INT_MAX || fd == dirfd(directory)) continue;
+      if (matches(static_cast<int>(fd))) { found = fcntl(fd, F_DUPFD_CLOEXEC, 0); if (found >= 0) break; }
+    }
+    closedir(directory);
+    if (found >= 0) return found;
+  }
+  char file[96];
+  snprintf(file, sizeof file, "/proc/self/map_files/%llx-%llx",
+           (unsigned long long)mapping.lo, (unsigned long long)mapping.hi);
+  int fd = open(file, ((mapping.prot & PROT_WRITE) ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+  if (matches(fd)) return fd;
+  if (fd >= 0) close(fd);
+  return -1;
+}
+
+// A Linux MAP_PRIVATE view of a mutable shared file is not a Mach COPYTRUE
+// snapshot: writes through other shared aliases can still change clean pages.
+// Freeze the bytes in a distinct immutable object, retaining sparse zero pages.
+int snapshot_file(int source, uint64_t offset, uint64_t len, int* index) {
+  struct stat information{};
+  if (fstat(source, &information) != 0 || information.st_size < 0) return -1;
+  const uint64_t file_size = static_cast<uint64_t>(information.st_size);
+  const uint64_t last_page = vm::round_up(file_size);
+  // A valid file mapping includes zero-fill after EOF in its final page. Those
+  // bytes are not readable with pread, and must not be added to the source file.
+  // Do not treat an arbitrary missing page or real read error as such a tail.
+  if (offset > last_page || len > last_page - offset) { errno = EINVAL; return -1; }
+  int fd = new_backing(len, index, true);
+  if (fd < 0) return -1;
+  alignas(16) uint8_t bytes[vm::kPage];
+  static const uint8_t zeros[vm::kPage] = {};
+  bool good = true;
+  for (uint64_t at = 0; good && at < len; at += sizeof bytes) {
+    size_t count = std::min<uint64_t>(sizeof bytes, len - at), read_at = 0;
+    uint64_t source_at = offset + at;
+    size_t data = source_at < file_size ? std::min<uint64_t>(count, file_size - source_at) : 0;
+    memset(bytes, 0, count);
+    while (read_at < data) {
+      ssize_t got = pread(source, bytes + read_at, data - read_at, source_at + read_at);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) { if (!got) errno = EIO; good = false; break; }
+      read_at += static_cast<size_t>(got);
+    }
+    if (!good || !memcmp(bytes, zeros, count)) continue;
+    size_t written = 0;
+    while (written < count) {
+      ssize_t n = pwrite(fd, bytes + written, count - written, at + written);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) { if (!n) errno = EIO; good = false; break; }
+      written += static_cast<size_t>(n);
+    }
+  }
+  if (good) return fd;
+  int error = errno;
+  ILOG(kMissing, "memory-entry COPYTRUE snapshot failed: file %#llx offset %#llx size %#llx errno %d",
+       (unsigned long long)file_size, (unsigned long long)offset, (unsigned long long)len, error);
+  close(fd);
+  port_gone(*index);
+  errno = error;
+  return -1;
 }
 
 // Fast lookup of a local memory-entry mapping covering [addr, addr + len).
@@ -427,16 +723,50 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
 
 // Fallback /proc/self/maps check for a shared mem-* mapping (only needed if LocalMap
 // missed, e.g. after eviction on an unusually huge process).
-int entry_backing_maps(uint64_t addr) {
+int entry_backing_maps(uint64_t addr, uint64_t len) {
   MapInfo mi;
   if (!map_info(addr, &mi)) return -1;
+  // Returning only an object id is valid solely at that object's offset zero.
+  // Subrange exports need a retained view with their actual file offset below.
+  if (!mi.shared || len > mi.hi - addr || mi.offset + (addr - mi.lo) != 0) return -1;
   const char* m = strstr(mi.path, "/.ikernel-shm/mem-");
   return m && !strstr(m, "(deleted)") ? atoi(m + strlen("/.ikernel-shm/mem-")) : -1;
 }
 
 }  // namespace
 
-void init() { ensure_table(); }
+void init() { ensure_table(); start_fd_service(); }
+
+void* map_shared_anonymous(uint64_t addr, uint64_t len, int prot, bool no_reserve) {
+  if (!len || (addr & (vm::kPage - 1)) || (len & (vm::kPage - 1)) || !vm::range_allocatable(addr, len)) {
+    errno = EINVAL;
+    return MAP_FAILED;
+  }
+  ensure_table();
+  int index = -1;
+  int fd = new_backing(len, &index, false);
+  if (fd < 0) return MAP_FAILED;
+  // An implicit Linux MAP_SHARED|ANONYMOUS object has no recoverable descriptor
+  // under Android's /proc policy. Own the backing from creation, before any
+  // inherited alias or Mach entry names it; never replace it with a copy later.
+  void* result = mmap(reinterpret_cast<void*>(addr), len, prot,
+      MAP_FIXED | MAP_SHARED | (no_reserve ? MAP_NORESERVE : 0), fd, 0);
+  int error = errno;
+  close(fd);
+  if (result != MAP_FAILED) {
+    LocalGuard guard;
+    remove_overlap_locked(addr, addr + len);
+    insert_slot_locked({addr, addr + len, index, 0, prot, false, true, false});
+  }
+  {
+    // A collector that scanned maps before this mmap must still see our pin.
+    // Drop it only after that locked scan completes, with the VMA now visible.
+    shm::Hold hold(g->lock);
+    port_gone(index); // no Mach port yet; live mappings keep the object through collect()
+  }
+  if (result == MAP_FAILED) errno = error;
+  return result;
+}
 
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
@@ -557,10 +887,25 @@ int logical_prot(uint64_t addr, int host_prot) {
 int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (!size) return 0;
   if (!vm::range_in_guest(src, size) || !vm::range_in_guest(dst, size)) return 1;
+  if (!vm::range_allocatable(dst, size)) return 2;
 
   // Small, unaligned, or overlapping copies go straight to memmove.
   if (size < kCowMinSize || (src & (vm::kPage - 1)) || (dst & (vm::kPage - 1)) ||
       (size & (vm::kPage - 1)) || (src < dst + size && dst < src + size)) {
+    prepare_write(dst, size);
+    memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
+    return 0;
+  }
+
+  // Replacing dst with a private snapshot is only equivalent to writing its bytes
+  // when the entire destination is private writable memory. In particular, a
+  // MAP_SHARED file must keep its backing: IconServices copies a new store.index
+  // into a mapped temporary file, then remaps that file and renames it in place.
+  // A private replacement loses the file write (and updates to its other aliases).
+  // Require one covering VMA as well, so a later shared/protected span is not lost.
+  MapInfo destination;
+  if (!map_info(dst, &destination) || destination.hi < dst + size || destination.shared ||
+      logical_prot(dst, destination.prot) != (PROT_READ | PROT_WRITE)) {
     prepare_write(dst, size);
     memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
     return 0;
@@ -656,6 +1001,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
 }
 
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name) {
+  if (*size > vm::kGuestHi - vm::kGuestLo) return 4;
   ensure_table();
   uint64_t len = vm::round_up(*size);
   if (!len) return 4;
@@ -674,6 +1020,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   if (!named_create) {
     addr = vm::round_down(offset);
     if (!vm::range_in_guest(addr, len)) return 1;
+    if (!vm::range_allocatable(addr, len)) return 2;
 
     // Check LocalMap FIRST (O(1), no /proc/self/maps scan, no throwaway backing file!).
     LocalMap lm;
@@ -700,7 +1047,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 
     // Fallback check only when creating a shared entry from an existing shared entry not in LocalMap.
     if (!want_copy && g_local_count.load(std::memory_order_relaxed) >= kLocalMaps) {
-      int shared_id = entry_backing_maps(addr);
+      int shared_id = entry_backing_maps(addr, len);
       bool imm = false;
       if (shared_id > 0 && retain(shared_id, &imm)) {
         if (!imm) {
@@ -710,6 +1057,51 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           return 0;
         }
         port_gone(static_cast<uint64_t>(shared_id));
+      }
+    }
+
+    if (!want_copy) {
+      MapInfo mapping;
+      if (map_info(addr, &mapping) && mapping.shared) {
+        if (len > mapping.hi - addr) return 4;
+        uint64_t file_offset = mapping.offset + (addr - mapping.lo);
+        int existing = -1;
+        {
+          shm::Hold hold(g->lock);
+          for (int i = 1; i < kEntries; ++i) {
+            const Entry& e = g->entries[i];
+            if (e.used && e.external && e.device == mapping.device && e.inode == mapping.inode &&
+                e.file_offset == file_offset && e.size >= len) {
+              __atomic_add_fetch(&g->entries[i].ports, 1, __ATOMIC_ACQ_REL);
+              existing = i; break;
+            }
+          }
+        }
+        if (existing > 0) {
+          *size = len; *name = port_for(existing);
+          return 0;
+        }
+        int original = fd_of_mapping(mapping);
+        if (original < 0) {
+          ILOG(kMissing, "memory entry cannot retain shared mapping %#llx size %#llx file offset %#llx errno %d",
+               (unsigned long long)addr, (unsigned long long)len, (unsigned long long)file_offset, errno);
+          return 6;
+        }
+        int index = -1;
+        int fd = new_backing(len, &index, false, original, file_offset);
+        close(original);
+        if (fd < 0) return 6;
+        close(fd);
+        {
+          LocalGuard guard;
+          remove_overlap_locked(addr, addr + len);
+          insert_slot_locked({addr, addr + len, index, 0, mapping.prot, false, true, false});
+        }
+        *size = len;
+        *name = port_for(index);
+        ILOG(kVm, "memory entry %d: retains shared file at %#llx offset %#llx size %#llx", index,
+             (unsigned long long)addr, (unsigned long long)file_offset, (unsigned long long)len);
+        return 0;
       }
     }
   }
@@ -781,8 +1173,12 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   }
   if (!e.used) return 4;
   if (!size) size = e.size > offset ? e.size - offset : 0;
+  if (size > vm::kGuestHi - vm::kGuestLo) return 4;
   uint64_t len = vm::round_up(size);
   if (!len) return 4;
+  if (offset > UINT64_MAX - len || e.file_offset > UINT64_MAX - offset - len) return 4;
+  if (e.external && offset + len > e.size) return 4;
+  uint64_t file_offset = e.file_offset + offset;
 
   const bool use_private = copy || e.immutable;
   const bool need_grow = offset + len > e.size;
@@ -794,6 +1190,20 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     struct stat st;
     if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < offset + len)
       (void)ftruncate(fd, static_cast<off_t>(offset + len));
+  }
+  if (copy && !e.immutable) {
+    int frozen = -1;
+    int snapshot = snapshot_file(fd, file_offset, len, &frozen);
+    close(fd);
+    if (snapshot < 0) {
+      ILOG(kMissing, "memory entry %llu COPYTRUE failed offset %#llx size %#llx errno %d",
+           (unsigned long long)index, (unsigned long long)file_offset, (unsigned long long)len, errno);
+      return 6;
+    }
+    close(snapshot);
+    int kr = map_entry(frozen, addr_io, len, mask, flags, 0, false, cur_prot);
+    port_gone(frozen);
+    return kr;
   }
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
@@ -813,7 +1223,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     if (!tracked) map_prot = prot;
   }
   void* r = mmap(reinterpret_cast<void*>(addr), len, map_prot,
-                 (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(offset));
+                 (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(file_offset));
   close(fd);
   if (r == MAP_FAILED) {
     if (tracked) on_unmap(addr, len);
@@ -854,7 +1264,7 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
     const uint64_t n = (mi.hi < start + len ? mi.hi : start + len) - p;
     if (!mi.shared) {
       const bool anonymous = mi.path[0] == 0 || mi.path[0] == '[';
-      if (!anonymous || (mi.prot & PROT_EXEC) || !vm::make_shareable(p, n, mi.prot)) return false;
+      if (!anonymous || !vm::make_shareable(p, n, mi.prot)) return false;
     }
     if (!vm::share_at(p, n, dst + (p - start))) return false;
     p += n;
@@ -866,10 +1276,12 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
 
 int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
           int* cur, int* max) {
+  if (size > vm::kGuestHi - vm::kGuestLo) return 1;
   uint64_t off_in_page = src & (vm::kPage - 1);
   uint64_t start = vm::round_down(src);
   uint64_t len = vm::round_up(size + off_in_page);
   if (!vm::range_in_guest(start, len)) return 1;
+  if (!copy && !vm::range_allocatable(start, len)) return 2;
   // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
   // and preserve logical guest protection for both copy and shared paths.
   if (!copy) prepare_write(start, len);
@@ -882,8 +1294,27 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   bool whole = start + len <= mi.hi;
   bool done = false;
   const bool shared = !copy && share_range(start, len, addr, &mi);
+  if (!copy && !shared && (mi.prot & PROT_EXEC)) {
+    // A separate private copy cannot implement JSC's shared W/X aliases: code
+    // written later would leave the executable view blank. Fail honestly if
+    // the host cannot make this executable mapping shareable.
+    vm::release(addr, len);
+    return 3;
+  }
   if (shared) {
     done = true;
+  } else if (copy && whole && mi.shared) {
+    int source = fd_of_mapping(mi);
+    if (source >= 0) {
+      int index = -1;
+      int snapshot = snapshot_file(source, mi.offset + (start - mi.lo), len, &index);
+      close(source);
+      if (snapshot >= 0) {
+        close(snapshot);
+        done = map_entry(index, &addr, len, 0, 0x4000 /*OVERWRITE*/, 0, false, mi.prot) == 0;
+        port_gone(index);
+      }
+    }
   } else if (whole && mi.path[0] == '/') {
     // File-backed (shared cache, a memory entry): map the same file pages, shared for a
     // memory entry without copy, private otherwise; code stays executable.

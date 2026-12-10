@@ -22,7 +22,7 @@ while read -r name url rev; do
         # New files count once git knows of them (intent to add). Whole object names, so
         # the patch reads the same from any clone.
         git -C "$dir" add -N .
-        git -C "$dir" diff --full-index > "$patch"
+        git -C "$dir" diff --binary --full-index > "$patch"
         echo "$name: $(grep -c '^diff --git' "$patch") files' changes saved to gpu/patches/$name.patch"
         continue
     fi
@@ -39,7 +39,7 @@ while read -r name url rev; do
     if [ "$(git -C "$dir" rev-parse HEAD)" != "$rev" ]; then
         echo "$name: $dir is at $(git -C "$dir" rev-parse --short HEAD), the patch is against ${rev:0:7}"
         status=1
-    elif git -C "$dir" diff --full-index | cmp -s - "$patch"; then
+    elif git -C "$dir" diff --binary --full-index | cmp -s - "$patch"; then
         echo "$name: matches gpu/patches/$name.patch"
     else
         echo "$name: $dir differs from gpu/patches/$name.patch (gpu-sources.sh save writes its changes there)"

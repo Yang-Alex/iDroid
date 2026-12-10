@@ -114,4 +114,9 @@
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
+    <string name="navigation_back">Back</string>
+    <string name="navigation_back_description">Back in iOS</string>
+    <string name="navigation_home">Home</string>
+    <string name="navigation_home_description">Go to the iOS Home Screen</string>
+    <string name="navigation_move_hint">Drag either button to move the controls</string>
 </resources>

@@ -20,6 +20,7 @@
 #include "memobj.h"
 #include "proc.h"
 #include "shm.h"
+#include "threads.h"
 #include "vm.h"
 
 namespace idroid::ipc {
@@ -451,6 +452,13 @@ void notify(uint32_t notify_port, uint32_t msgid, uint32_t value) {
 
 void kill_port(uint32_t id, bool wake_self = true);
 
+void reclaim_semaphore_locked(uint32_t id, uint64_t handle) {
+  if (!id || id >= kMaxPorts) return;
+  Port& p = g->ports[id];
+  if (p.used && p.alive && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kSemaphore &&
+      p.kobj_data == handle && p.srights == 0) kill_port(id);
+}
+
 // Kernel objects that exist only as the handle a task holds (the kernel keeps no id of
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
@@ -467,6 +475,10 @@ void drop_send(uint32_t id) {
       uint32_t n = p.ns_notify;
       p.ns_notify = 0;
       notify(n, 70 /*MACH_NOTIFY_NO_SENDERS*/, p.mscount);
+    }
+    if (p.used && p.alive && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kSemaphore) {
+      if (threads::semaphore_no_senders(p.kobj_data)) kill_port(id);
+      return;
     }
     if (p.used && p.kind == Kind::kKobj && handle_object(p.kobj)) {
       if (p.kobj == mig::Kobj::kMemEntry && p.alive) memobj::port_gone(p.kobj_data);
@@ -579,6 +591,8 @@ void enqueue(uint32_t id, Msg* m) {
 void kill_port(uint32_t id, bool wake_self) {
   Port& p = g->ports[id];
   if (!p.used || !p.alive) return;
+  if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kSemaphore)
+    threads::semaphore_port_died(p.kobj_data);
   if (p.owner_task >= 0) owner_unlink(id);
   if (log_on(Log::kMissing) && p.srights > 1 && !p.pd_notify && p.recv_task >= 0) {
     logf("ikernel: port %u dies with %d send rights (receiver pid %d)", id, p.srights,
@@ -736,6 +750,7 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
   switch (disposition) {
     case 16:  // MOVE_RECEIVE
       if (!e->recv) return false;
+      leave_sets(id);
       e->recv = false;
       ILOG(kLoad, "ipc: receive right of port %u leaves task %d (name %#x)", id, p.recv_task, name);
       p.recv_task = -1;
@@ -1396,8 +1411,13 @@ void task_destroy(int t) {
   // Its threads and semaphores go with it (whoever else holds a right has a dead name).
   while (uint32_t id = tk.owned_head) {
     owner_unlink(id);
-    kill_port(id);
+    Port& p = g->ports[id];
+    if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kSemaphore) {
+      threads::semaphore_deactivate(p.kobj_data, t);
+      if (!p.srights && threads::semaphore_no_senders(p.kobj_data)) kill_port(id);
+    } else kill_port(id);
   }
+  threads::semaphore_task_gone(t, reclaim_semaphore_locked);
   tk.owned = 0;
   kill_port(tk.task_port);
   tk.used = false;
@@ -1537,6 +1557,55 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   return p.kobj;
 }
 
+int semaphore_create(int owner, int32_t policy, int32_t value, uint32_t* name) {
+  *name = 0;
+  IpcHold h;
+  if (owner < 0 || owner >= kMaxTasks || !g->tasks[owner].used || value < 0 || (policy & ~6)) return 4;
+  uint64_t handle = 0;
+  int kr = threads::semaphore_allocate(owner, policy, value, &handle);
+  if (kr) return kr;
+  uint32_t id = alloc_port(Kind::kKobj);
+  Port& p = g->ports[id];
+  p.kobj = mig::Kobj::kSemaphore; p.kobj_data = handle; p.srights = 1;
+  owner_link(owner, id);
+  threads::semaphore_bind(handle, id);
+  *name = insert(id, R_SEND);
+  return 0;
+}
+
+int semaphore_destroy(int owner, uint32_t name) {
+  IpcHold h;
+  if (owner < 0 || owner >= kMaxTasks || !g->tasks[owner].used) return 4;
+  Entry* e = entry(name);
+  if (!e || !e->send_urefs || e->dead_urefs || e->port == kDead) return 4;
+  uint32_t id = e->port;
+  Port& p = g->ports[id];
+  if (!p.used || !p.alive || p.kind != Kind::kKobj || p.kobj != mig::Kobj::kSemaphore) return 4;
+  if (threads::semaphore_deactivate(p.kobj_data, owner)) owner_unlink(id);
+  // semaphore_consume_ref_t consumes exactly the supplied send reference.
+  --e->send_urefs; drop_send(id);
+  if (!e->send_urefs && !e->recv && !e->sonce && !e->dead_urefs) free_name(name);
+  return 0;
+}
+
+int semaphore_acquire(uint32_t name, uint64_t* handle, int* pid) {
+  IpcHold h;
+  if (g_task < 0 || !g->tasks[g_task].used) return 15;
+  Entry* e = entry(name);
+  if (!e) return 15;
+  if (!e->send_urefs || e->dead_urefs || e->port == kDead) return 17;
+  Port& p = g->ports[e->port];
+  if (!p.used || !p.alive) return 17;
+  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kSemaphore) return 20;
+  *handle = p.kobj_data; *pid = g->tasks[g_task].pid;
+  return threads::semaphore_pin(*handle, g_task, *pid);
+}
+
+void semaphore_reclaim(uint32_t port, uint64_t handle) {
+  IpcHold h;
+  reclaim_semaphore_locked(port, handle);
+}
+
 uint32_t port_allocate(uint32_t right) {
   IpcHold h;
   if (right == 1) {
@@ -1591,7 +1660,7 @@ int port_destruct(uint32_t name, int32_t srdelta, uint64_t) {
   uint32_t id = e->port;
   e->recv = false;
   kill_port(id);
-  if (!e->send_urefs && !e->sonce) free_name(name);
+  if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name(name);
   return 0;
 }
 
@@ -1660,7 +1729,7 @@ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
         if (!e->recv) return 17;
         e->recv = false;
         kill_port(e->port);
-        if (!e->send_urefs && !e->sonce) free_name(name);
+        if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name(name);
       }
       return 0;
     case 2:  // SEND_ONCE
@@ -1777,6 +1846,27 @@ int port_type(uint32_t name, uint32_t* type) {
   if (e->pset) t |= TYPE_PORT_SET;
   if (e->dead_urefs) t |= TYPE_DEAD_NAME;
   *type = t;
+  return 0;
+}
+
+int port_get_refs(uint32_t name, uint32_t right, uint32_t* refs) {
+  // Canonical mach_port_get_refs semantics: a valid name lacking the queried
+  // right succeeds with zero. MACH_PORT_NULL/DEAD have special send semantics.
+  if (right >= 5) return 18; // KERN_INVALID_VALUE
+  if (!name || name == UINT32_MAX) {
+    if (right == 0 || right == 2) { *refs = 1; return 0; }
+    return 15; // KERN_INVALID_NAME
+  }
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e) return 15;
+  switch (right) {
+    case 0: *refs = e->send_urefs; break;
+    case 1: *refs = e->recv ? 1 : 0; break;
+    case 2: *refs = e->sonce ? 1 : 0; break;
+    case 3: *refs = e->pset ? 1 : 0; break;
+    case 4: *refs = e->dead_urefs; break;
+  }
   return 0;
 }
 

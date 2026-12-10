@@ -68,6 +68,9 @@ final class PanelLink {
      * 0: now, as the server gets it.
      */
     synchronized void touch(long nanos, int finger, int phase, float x, float y) {
+        // Android Back button events can have NaN touch coordinates. They are not
+        // digitizer samples and must never reach iOS's HID event stream.
+        if (!Float.isFinite(x) || !Float.isFinite(y)) return;
         if (nanos != touchTime) {
             touchTime = nanos;
             send(packet(TIME).putLong(nanos).putLong(0));
@@ -77,6 +80,11 @@ final class PanelLink {
 
     void key(int usage, boolean down) {
         send(packet(KEY).putInt(0x0C).putInt(usage).putInt(down ? 1 : 0).putInt(0));
+    }
+
+    String diagnosticState() {
+        Socket s = socket;
+        return "socket=" + (s != null && s.isConnected() && !s.isClosed()) + ",queued=" + outgoing.size();
     }
 
     private static ByteBuffer packet(int magic) {

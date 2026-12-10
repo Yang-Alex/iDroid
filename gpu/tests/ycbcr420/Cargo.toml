@@ -1,0 +1,8 @@
+[package]
+name = "idroid-ycbcr420-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+metal2vulkan-runtime = { path = "../../../work/src/metal2vulkan/crates/metal2vulkan-runtime" }

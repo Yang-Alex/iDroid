@@ -4,6 +4,8 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <cstdio>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -21,6 +23,9 @@ namespace {
 
 constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
 uint64_t g_bits[kPages / 64];  // 1 = used
+static_assert(kPages % 64 == 0);
+static_assert(kCommpageAreaLo < kCommpageRo && kCommpage + kPage <= kCommpageAreaHi);
+static_assert(kCommpageAreaHi < kNestingStart && kNestingStart < kGuestHi);
 std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
@@ -125,7 +130,46 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
 
 void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 
+void reserve_fixed_areas() {
+  set_range((kCommpageAreaLo - kGuestLo) / kPage, (kCommpageAreaHi - kCommpageAreaLo) / kPage, true);
+  set_range((kNestingStart - kGuestLo) / kPage, (kGuestHi - kNestingStart) / kPage, true);
+}
+
+void report_protect_failure_impl(uint64_t addr, uint64_t len, int prot, int error) {
+  // A failing protection change can mean an unmapped address OR Linux's VMA
+  // limit. Preserve the real error, and inspect only this process's map bounds.
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  unsigned count = 0; uint64_t found_lo = 0, found_hi = 0;
+  char permissions[5] = "----", line[160], buffer[4096]; size_t used = 0;
+  if (fd >= 0) {
+    ssize_t n;
+    while ((n = read(fd, buffer, sizeof buffer)) > 0) {
+      for (ssize_t i = 0; i < n; ++i) {
+        if (buffer[i] != '\n') {
+          if (used + 1 < sizeof line) line[used++] = buffer[i];
+          continue;
+        }
+        ++count; line[used] = 0; used = 0;
+        unsigned long long lo, hi; char p[5] = {};
+        if (sscanf(line, "%llx-%llx %4s", &lo, &hi, p) == 3 && addr >= lo && addr < hi) {
+          found_lo = lo; found_hi = hi; memcpy(permissions, p, sizeof permissions);
+        }
+      }
+    }
+    close(fd);
+  }
+  logf("VM protect failed addr %#llx len %#llx prot %#x host_errno %d vmas %u mapping %#llx..%#llx %s",
+       static_cast<unsigned long long>(addr), static_cast<unsigned long long>(len), prot, error,
+       count, static_cast<unsigned long long>(found_lo), static_cast<unsigned long long>(found_hi), permissions);
+}
+
 }  // namespace
+
+void report_protect_failure(uint64_t addr, uint64_t len, int prot, int error) {
+  int saved = errno;
+  report_protect_failure_impl(addr, len, prot, error);
+  errno = saved;
+}
 
 void reserve_all() {
   void* r = mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
@@ -133,8 +177,7 @@ void reserve_all() {
   if (r != reinterpret_cast<void*>(kGuestLo))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
           (unsigned long long)kGuestHi, strerror(errno));
-  // Nothing is handed out above the commpage nesting area.
-  set_range((kNestingStart - kGuestLo) / kPage, (kGuestHi - kNestingStart) / kPage, true);
+  reserve_fixed_areas();
 }
 
 void reset() {
@@ -143,13 +186,20 @@ void reset() {
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
   set_range(0, (kNestingStart - kGuestLo) / kPage, false);
-  set_range((kNestingStart - kGuestLo) / kPage, (kGuestHi - kNestingStart) / kPage, true);
+  reserve_fixed_areas();
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
 }
 
 void reset_keeping(const Range* kept, int nkept) {
+  uint64_t previous = kGuestLo;
+  for (int i = 0; i < nkept; ++i) {
+    if (kept[i].lo < previous || kept[i].hi < kept[i].lo ||
+        !range_in_guest(kept[i].lo, kept[i].hi - kept[i].lo) ||
+        ((kept[i].lo | kept[i].hi) & (kPage - 1))) fatal("invalid kept guest VM range");
+    previous = kept[i].hi;
+  }
   memobj::reset_local();
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
@@ -174,7 +224,7 @@ void reset_keeping(const Range* kept, int nkept) {
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
-  set_range((kNestingStart - kGuestLo) / kPage, (kGuestHi - kNestingStart) / kPage, true);
+  reserve_fixed_areas();
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
 }
@@ -195,9 +245,12 @@ bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
 void clear_ro_cache_dirty() { g_ro_dirty.store(false, std::memory_order_relaxed); }
 
 void mark(uint64_t addr, uint64_t len, bool v) {
+  if ((addr & (kPage - 1)) || len > kGuestHi - kGuestLo ||
+      !range_in_guest(addr, round_up(len))) return;
   Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   set_range(p, n, v);
+  if (!v && !range_allocatable(addr, n * kPage)) reserve_fixed_areas();
   if (!v) {
     if (g_alloc_cur == p + n) g_alloc_cur = p;
     if (g_heap_cur == p + n) g_heap_cur = p;
@@ -205,19 +258,26 @@ void mark(uint64_t addr, uint64_t len, bool v) {
 }
 
 bool is_free(uint64_t addr, uint64_t len) {
-  if (!range_in_guest(addr, len)) return false;
+  if ((addr & (kPage - 1)) || len > kGuestHi - kGuestLo ||
+      !range_allocatable(addr, round_up(len))) return false;
   Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
 
 uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
+  if (!len || len > kGuestHi - kGuestLo || align < kPage ||
+      align > kGuestHi || (align & (align - 1))) return 0;
   uint64_t n = round_up(len) / kPage;
   if (n == 0) return 0;
   uint64_t step = align / kPage;
   Guard g;
   auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
-    uint64_t p = step == 1 ? from : (from + step - 1) / step * step;
+    // Alignment is in absolute guest addresses, not relative to the4GiB base.
+    const uint64_t base_pages = kGuestLo / kPage;
+    auto aligned = [&](uint64_t index) { return step == 1 ? index :
+        (index + base_pages + step - 1) / step * step - base_pages; };
+    uint64_t p = aligned(from);
     while (p + n <= to) {
       uint64_t w = p >> 6;
       uint64_t bit = p & 63;
@@ -225,12 +285,12 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
       if (rem == (~0ull >> bit)) {
         uint64_t next_p = (w + 1) << 6;
         while (next_p + n <= to && g_bits[next_p >> 6] == ~0ull) next_p += 64;
-        p = step == 1 ? next_p : (next_p + step - 1) / step * step;
+        p = aligned(next_p);
         continue;
       }
       if (rem & 1) {
         uint64_t next_p = p + static_cast<uint64_t>(__builtin_ctzll(~rem));
-        p = step == 1 ? next_p : (next_p + step - 1) / step * step;
+        p = aligned(next_p);
         continue;
       }
       uint64_t hit = first_used_in_range(p, n);
@@ -239,12 +299,14 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
         return kGuestLo + p * kPage;
       }
       uint64_t next_p = hit + 1;
-      p = step == 1 ? next_p : (next_p + step - 1) / step * step;
+      p = aligned(next_p);
     }
     return UINT64_MAX;
   };
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
   uint64_t top = (kNestingStart - kGuestLo) / kPage;
+  if (n > top) return 0;
+  if (h > top) h = top;
   uint64_t* cur = hint == kAllocHint ? &g_alloc_cur : (hint == kHeapRangeLo ? &g_heap_cur : nullptr);
   // Keep default-range allocations in [kAllocHint, kDefaultRangeEnd) before spilling above,
   // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling.
@@ -271,6 +333,8 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
 }
 
 void release(uint64_t addr, uint64_t len) {
+  if ((addr & (kPage - 1)) || len > kGuestHi - kGuestLo ||
+      !range_allocatable(addr, round_up(len))) return;
   len = round_up(len);
   memobj::on_unmap(addr, len);
   note_ro_cache_write(addr, len);
@@ -291,6 +355,7 @@ bool is_heap_tag(uint32_t tag) {
 }
 
 int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, int prot) {
+  if (size > kGuestHi - kGuestLo || mask == UINT64_MAX || (mask & (mask + 1))) return 4;
   uint64_t len = round_up(size);
   if (!len) return 4;  // KERN_INVALID_ARGUMENT
   uint64_t addr = *addr_io;
@@ -306,15 +371,17 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
       addr = 0;
     }
     if (!addr) return 3;  // KERN_NO_SPACE
-  } else if (!range_in_guest(addr, len) || (addr & (kPage - 1))) {
+  } else if (!range_allocatable(addr, len) || (addr & (kPage - 1))) {
     return 1;  // KERN_INVALID_ADDRESS
   } else if (!(flags & 0x4000) && !is_free(addr, len)) {
     return 3;
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
-  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+    if (flags & 1) mark(addr, len, false);
     return 3;
+  }
   mark(addr, len, true);
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
@@ -323,21 +390,31 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
 }
 
 int protect(uint64_t a, uint64_t size, int prot) {
+  if (!size) return 0;
+  if (!range_in_guest(a, size)) return 1;
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
   if (!len) return 0;
-  if (!range_in_guest(addr, len)) return 1;
+  if (!range_allocatable(addr, len)) return 2;
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   memobj::on_protect(addr, len, prot);
-  return mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2;  // KERN_PROTECTION_FAILURE
+  if (mprotect(reinterpret_cast<void*>(addr), len, prot) == 0) return 0;
+  int error = errno;
+  report_protect_failure(addr, len, prot, error);
+  errno = error;
+  return 2; // KERN_PROTECTION_FAILURE, preserving the actual failure.
 }
 
 int deallocate(uint64_t a, uint64_t size) {
+  if (!size) return 0;
+  if (!range_in_guest(a, size)) return 1;
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
-  if (len && range_in_guest(addr, len)) release(addr, len);
+  if (!range_allocatable(addr, len)) return 2;
+  if (len) release(addr, len);
   return 0;
 }
 
 bool write_code(uint64_t addr, const void* bytes, size_t n) {
+  if (!range_allocatable(addr, n)) return false;
   uint64_t page = round_down(addr), len = round_up(addr + n) - page;
   memobj::prepare_write(page, len);
   note_ro_cache_write(page, len);
@@ -380,6 +457,7 @@ int64_t monotonic_ns() {
 }  // namespace
 
 bool make_shareable(uint64_t addr, uint64_t len, int prot) {
+  if (!range_allocatable(addr, len)) return false;
   memobj::prepare_write(addr, len);
   note_ro_cache_write(addr, len);
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
@@ -393,15 +471,33 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   g_held_lo = addr;
   g_held_hi = addr + len;
   g_holding = 1;
-  // Read-only while its bytes move, so they are the same in the file as in the memory it
-  // replaces.
-  mprotect(at, len, PROT_READ);
-  if (pwrite(fd, at, len, 0) != static_cast<ssize_t>(len)) {
+  // Hold writers while the backing changes, preserving execution for any thread
+  // already running here. The old and replacement mappings contain identical code.
+  bool copied = mprotect(at, len, PROT_READ | (prot & PROT_EXEC)) == 0;
+  if (copied && (prot & PROT_EXEC)) {
+    // JSC aliases a large, mostly empty JIT reservation before emitting code.
+    // Preserve every populated byte, but keep zero pages as sparse file holes
+    // rather than physically committing the whole executable pool.
+    static const uint8_t zeros[kPage] = {};
+    const auto* bytes = reinterpret_cast<const uint8_t*>(at);
+    for (uint64_t offset = 0; copied && offset < len; offset += kPage) {
+      size_t count = len - offset < kPage ? len - offset : kPage;
+      if (!memcmp(bytes + offset, zeros, count)) continue;
+      size_t written = 0;
+      while (written < count) {
+        ssize_t n = pwrite(fd, bytes + offset + written, count - written,
+                           static_cast<off_t>(offset + written));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { copied = false; break; }
+        written += static_cast<size_t>(n);
+      }
+    }
+  } else if (copied && pwrite(fd, at, len, 0) != static_cast<ssize_t>(len)) {
     // Some of it cannot be read: page by page, and such a page stays zero.
     for (uint64_t o = 0; o < len; o += kPage)
       (void)!pwrite(fd, reinterpret_cast<void*>(addr + o), kPage, static_cast<off_t>(o));
   }
-  const bool ok = mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
+  const bool ok = copied && mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
   if (!ok) mprotect(at, len, prot);
   close(fd);
   g_released_ns = monotonic_ns();
@@ -411,6 +507,7 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
 }
 
 bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
+  if (!range_allocatable(dst, len)) return false;
   memobj::on_unmap(dst, len);
   note_ro_cache_write(dst, len);
   // An old size of 0 maps a shared mapping's pages again and leaves the mapping where it is.

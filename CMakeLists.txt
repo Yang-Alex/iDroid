@@ -23,6 +23,8 @@ add_executable(ikernel
   kernel/bsd_sysctl.cpp
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp
+  kernel/bsd_net.cpp
+  kernel/bsd_net_state.cpp
   kernel/bsd_misc.cpp
   kernel/codesign.cpp
   kernel/mach.cpp

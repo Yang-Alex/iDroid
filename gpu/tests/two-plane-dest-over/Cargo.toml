@@ -1,0 +1,8 @@
+[package]
+name = "idroid-two-plane-dest-over-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+metal2vulkan-runtime = { path = "../../../work/src/metal2vulkan/crates/metal2vulkan-runtime" }
+metal2vulkan = { path = "../../../work/src/metal2vulkan/crates/metal2vulkan" }

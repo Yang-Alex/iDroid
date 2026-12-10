@@ -8,6 +8,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.MotionEvent;
@@ -66,6 +67,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
+    private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
+    private int inputGeneration;
+    private boolean navigating;
     private boolean waking;            // main thread: the touch under way is the side button
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
     private PanelLink link;
@@ -325,7 +329,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (wasUp) downSince = now;
         }
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, READY_AT_LATEST_MS);
-        if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
+        if (!isConnected) post(this::cancelInput);
         draw();
         post(this::keepMoving);
     }
@@ -376,7 +380,71 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             x = (px - screen.left) / screen.width();
             y = (py - screen.top) / screen.height();
         }
-        link.touch(nanos, finger, phase, Math.max(0f, Math.min(1f, x)), Math.max(0f, Math.min(1f, y)));
+        emitTouch(nanos, finger, phase, Math.max(0f, Math.min(1f, x)), Math.max(0f, Math.min(1f, y)));
+    }
+
+    private void emitTouch(long nanos, int finger, int phase, float x, float y) {
+        if (!Float.isFinite(x) || !Float.isFinite(y)) return;
+        fingerX[finger] = x;
+        fingerY[finger] = y;
+        if (link != null) link.touch(nanos, finger, phase, x, y);
+    }
+
+    /** Release active contacts and invalidate queued synthetic-gesture callbacks. Main thread. */
+    void cancelInput() {
+        ++inputGeneration;
+        navigating = false;
+        backFinger = -1;
+        backEnding = false;
+        for (int f = 0; f < MAX_FINGERS; ++f) {
+            if (pointerOfFinger[f] != -1) emitTouch(0, f, PanelLink.UP, fingerX[f], fingerY[f]);
+            pointerOfFinger[f] = -1;
+        }
+        if (waking && link != null) link.key(PanelLink.USAGE_POWER, false);
+        waking = false;
+    }
+
+    /** A complete Back gesture also works for a hardware button or Android's right edge. */
+    void navigateBack() { navigate("Back", 0f, 0.5f, 0.72f, 0.5f, 220); }
+
+    /** Touch-based Home, rather than the legacy HID Home key the firmware may not accept. */
+    void navigateHome() { navigate("Home", 0.5f, 0.995f, 0.5f, 0.30f, 280); }
+
+    /** Low-frequency navigation diagnostics; never logs the per-move touch stream. */
+    void debugNavigation(String line) {
+        Log.d("iDroidNavigation", line);
+    }
+
+    private void navigate(String action, float x0, float y0, float x1, float y1, long duration) {
+        boolean active = showsIos();
+        synchronized (lock) {
+            debugNavigation(action + " accepted=" + active + " connected=" + connected
+                    + " ready=" + ready + " panelOn=" + panelOn + " waking=" + waking
+                    + " splash=" + (splashStart != 0) + " shown=" + shown(SystemClock.uptimeMillis())
+                    + " gpuFrames=" + DisplayLink.frames() + " linkFrames=" + linkFrames
+                    + " " + (link == null ? "link=null" : link.diagnosticState()));
+        }
+        if (!active) return;
+        cancelInput();
+        navigating = true;
+        final int generation = inputGeneration, f = fingerOf(SYNTHETIC, true), steps = 18;
+        if (f < 0) { navigating = false; return; }
+        emitTouch(0, f, PanelLink.DOWN, x0, y0);
+        for (int s = 1; s <= steps; ++s) {
+            final int step = s;
+            postDelayed(() -> {
+                if (generation != inputGeneration || !navigating) return;
+                if (!showsIos()) { cancelInput(); return; }
+                float progress = (float) step / steps;
+                float x = x0 + (x1 - x0) * progress, y = y0 + (y1 - y0) * progress;
+                emitTouch(0, f, PanelLink.MOVE, x, y);
+                if (step == steps) {
+                    emitTouch(0, f, PanelLink.UP, x, y);
+                    pointerOfFinger[f] = -1;
+                    navigating = false;
+                }
+            }, duration * s / steps);
+        }
     }
 
     // ---- Android's back ----
@@ -384,7 +452,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // iOS has no back key: its back is the swipe in from the left edge (a navigation stack
     // pops, Safari goes back a page). Android's back gesture from the left edge becomes that
     // swipe as it happens (MainActivity passes on the system's progress), so the page follows
-    // the finger. A back with no gesture to follow (the button) does nothing.
+    // the finger. Buttons and the right edge synthesize a complete left-edge swipe.
 
     /** A finger slot held by the back swipe, not by a pointer. */
     private static final int SYNTHETIC = -2;
@@ -401,7 +469,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * on this view. False if there is no iOS on the panel to take it.
      */
     boolean backStart(float touchX, float touchY) {
-        if (!showsIos()) return false;
+        if (!showsIos() || !Float.isFinite(touchX) || !Float.isFinite(touchY)) return false;
+        if (navigating) cancelInput();
         if (backFinger >= 0) return true;  // the last one is still ending
         int f = fingerOf(SYNTHETIC, true);
         if (f < 0) return true;  // every finger down
@@ -409,21 +478,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         backEnding = false;
         backX = 0f;
         backY = panelY(touchY);
-        link.touch(0, f, PanelLink.DOWN, 0f, backY);  // at the rim: iOS sees a finger come in over the edge
+        emitTouch(0, f, PanelLink.DOWN, 0f, backY);  // at the rim: iOS sees a finger come in over the edge
         backMove(touchX, touchY);
         return true;
     }
 
     /** The finger moved: as far from the panel's left edge as it is from the edge it came in at. */
     void backMove(float touchX, float touchY) {
-        if (!backHeld() || backEnding) return;
+        if (!backHeld() || backEnding || !Float.isFinite(touchX) || !Float.isFinite(touchY)) return;
         float x;
         synchronized (lock) {
             x = (touchX - screen.left) / screen.width();
         }
         backX = Math.max(0f, Math.min(1f, x));
         backY = panelY(touchY);
-        link.touch(0, backFinger, PanelLink.MOVE, backX, backY);
+        emitTouch(0, backFinger, PanelLink.MOVE, backX, backY);
     }
 
     /**
@@ -434,16 +503,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void backEnd(boolean commit) {
         if (!backHeld() || backEnding) return;
         backEnding = true;
-        final int f = backFinger;
+        final int f = backFinger, generation = inputGeneration;
         final float from = backX, to = commit ? Math.max(backX, BACK_COMMIT_X) : 0f;
         for (int s = 1; s <= BACK_END_STEPS; ++s) {
             final int step = s;
             postDelayed(() -> {
-                if (backFinger != f || !backHeld()) return;
+                if (generation != inputGeneration || backFinger != f || !backHeld()) return;
                 backX = from + (to - from) * step / BACK_END_STEPS;
-                link.touch(0, f, PanelLink.MOVE, backX, backY);
+                emitTouch(0, f, PanelLink.MOVE, backX, backY);
                 if (step == BACK_END_STEPS) {
-                    link.touch(0, f, PanelLink.UP, backX, backY);
+                    emitTouch(0, f, PanelLink.UP, backX, backY);
                     pointerOfFinger[f] = -1;
                     backFinger = -1;
                 }
@@ -475,6 +544,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onTouchEvent(MotionEvent e) {
         if (link == null) return false;
         int action = e.getActionMasked();
+        if (navigating) {
+            if (action == MotionEvent.ACTION_DOWN) cancelInput();
+            else return true;
+        }
         synchronized (lock) {
             if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {

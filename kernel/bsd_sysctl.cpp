@@ -7,6 +7,7 @@
 #include <ctime>
 
 #include "darwin.h"
+#include "bsd_net_state.h"
 #include "log.h"
 #include "trap.h"
 
@@ -241,6 +242,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
+  Sys network;
+  if (net_state_sysctl(name, n, a[2], a[3], a[4], a[5], &network)) return network;
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
     // sysctl.name2oid: newp = name, oldp = int[]
     const char* nm = reinterpret_cast<const char*>(a[4]);

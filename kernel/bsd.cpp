@@ -22,6 +22,7 @@
 #include "hostlink.h"
 #include "iokit.h"
 #include "darwin.h"
+#include "bsd_net_state.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -42,6 +43,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
+bool net_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
@@ -180,6 +182,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
 int linux_prot(uint64_t p) { return static_cast<int>(p & 7); }
 
 Sys do_mmap(const uint64_t* a) {
+  if (a[1] > vm::kGuestHi - vm::kGuestLo) return Sys::fail(d::ENOMEM_);
   uint64_t addr = a[0], len = vm::round_up(a[1]);
   int prot = linux_prot(a[2]);
   int flags = static_cast<int>(a[3]);
@@ -188,7 +191,7 @@ Sys do_mmap(const uint64_t* a) {
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
   if (flags & d::MAP_FIXED_) {
-    if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
+    if ((addr & (vm::kPage - 1)) || !vm::range_allocatable(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
   } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
@@ -206,8 +209,10 @@ Sys do_mmap(const uint64_t* a) {
   // Sasquatch: SIGSEGV at 0x860). Mapped writable for the rewrite, which copies only the pages it
   // changes, then given the asked protection; only the file's own bytes are scanned.
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
-  void* r = mmap(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
-                 anon ? -1 : fd, anon ? 0 : off);
+  void* r = anon && (flags & d::MAP_SHARED_)
+      ? memobj::map_shared_anonymous(addr, len, prot, (flags & d::MAP_NORESERVE_) != 0)
+      : mmap(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
+             anon ? -1 : fd, anon ? 0 : off);
   if (r == MAP_FAILED) {
     int e = errno;
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
@@ -875,6 +880,9 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
 }  // namespace
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
+  Sys network;
+  if (net_state_call(c, n, a, &network)) return network;
+  if (net_call(c, n, a, &network)) return network;
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
@@ -940,6 +948,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel:
       if (static_cast<int>(a[0]) == kLogFd) return Sys::fail(d::EBADF_);
+      net_state_closed(static_cast<int>(a[0]));
       return host(close(static_cast<int>(a[0])));
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
@@ -1135,18 +1144,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
 
     case B_mmap: return do_mmap(a);
     case B_munmap: {
+      if (a[1] > vm::kGuestHi - vm::kGuestLo) return Sys::fail(d::EINVAL_);
       uint64_t addr = a[0], len = vm::round_up(a[1]);
-      if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
+      if ((addr & (vm::kPage - 1)) || !vm::range_allocatable(addr, len)) return Sys::fail(d::EINVAL_);
       vm::release(addr, len);
       return Sys::ok();
     }
     case B_mprotect: {
+      if (!vm::range_in_guest(a[0], a[1])) return Sys::fail(d::EINVAL_);
       uint64_t addr = vm::round_down(a[0]), len = vm::round_up(a[0] + a[1] - addr);
-      if (!vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_allocatable(addr, len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
-      return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+      int result = mprotect(reinterpret_cast<void*>(addr), len, prot);
+      if (result < 0) vm::report_protect_failure(addr, len, prot, errno);
+      return host(result);
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page
@@ -1310,13 +1323,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 4) {
         // sandbox_container_path_for_pid / _for_audit_token: {pid, pidversion, buffer, size,
-        // 1}. No process runs in a sandbox container here: the path is empty (callers
-        // then use the process's own home), and it has to be written.
+        // 1}. No kernel-owned data-container association exists here. Report
+        // its absence so callers can query LaunchServices. Success with an
+        // empty path makes Safari cache an invalid container URL and crash.
         uint64_t args[4];
+        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         memcpy(args, gp<uint8_t>(a[2]), sizeof args);
         if (args[3] && !vm::range_in_guest(args[2], 1)) return Sys::fail(d::EFAULT_);
-        if (args[3]) *gp<char>(args[2]) = 0;
-        return Sys::ok();
+        return Sys::fail(d::ENOENT_);
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
         // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
@@ -1333,6 +1347,26 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(args, gp<uint8_t>(a[2]), sizeof args);
         if (!vm::range_in_guest(args[0], 8)) return Sys::fail(d::EFAULT_);
         uint64_t result = !args[2] && proc::sandboxed(static_cast<int32_t>(args[1]));
+        // Network.framework otherwise chooses the unavailable Mach DNS broker.
+        // When the app explicitly supplies our real DNS-SD endpoint, advertise
+        // that this broker is unavailable so Network uses its ordinary UDS API.
+        // libsystem_sandbox translates public GLOBAL_NAME=2 to internal filter6.
+        constexpr char operation[] = "mach-lookup";
+        constexpr char service[] = "com.apple.dnssd.service";
+        if (args[2] && vm::range_in_guest(args[2], sizeof operation) &&
+            !memcmp(gp<void>(args[2]), operation, sizeof operation) &&
+            vm::range_in_guest(a[2], 5 * sizeof(uint64_t))) {
+          uint64_t extra[2]; memcpy(extra, gp<uint8_t>(a[2]) + 24, sizeof extra);
+          if (extra[0] == 6 && vm::range_in_guest(extra[1], sizeof service) &&
+              !memcmp(gp<void>(extra[1]), service, sizeof service)) {
+            constexpr char setting[] = "IDROID_DNS_PROXY_PATH=";
+            for (int j = 0; j < proc::g_nguest_env; ++j)
+              if (!strncmp(proc::g_guest_env[j], setting, sizeof setting - 1) &&
+                  proc::g_guest_env[j][sizeof setting - 1] == '/') result = 1;
+            ILOG(kTrap, "  DNS Mach broker availability: %s", result ? "unavailable; using DNS-SD" : "default");
+          }
+        }
+        memobj::prepare_write(args[0], 8);
         memcpy(gp<uint8_t>(args[0]), &result, 8);
         return Sys::ok();
       }
@@ -1407,10 +1441,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ETIMEDOUT_);
     }
     case B_gettid: {
-      // gettid(uid*, gid*): per-thread credentials; none set
-      if (a[0]) { int32_t m = -1; memcpy(gp<uint8_t>(a[0]), &m, 4); }
-      if (a[1]) { int32_t m = -1; memcpy(gp<uint8_t>(a[1]), &m, 4); }
-      return Sys::fail(d::ESRCH_);
+      // XNU gettid reports an explicit thread override, not the process's IDs.
+      // With none it returns ESRCH without touching either output pointer.
+      proc::Cred cr;
+      if (!proc::thread_identity(&cr)) return Sys::fail(d::ESRCH_);
+      if (!vm::range_in_guest(a[0], sizeof cr.ruid)) return Sys::fail(d::EFAULT_);
+      memcpy(gp<uint8_t>(a[0]), &cr.ruid, sizeof cr.ruid);
+      if (!vm::range_in_guest(a[1], sizeof cr.rgid)) return Sys::fail(d::EFAULT_);
+      memcpy(gp<uint8_t>(a[1]), &cr.rgid, sizeof cr.rgid);
+      return Sys::ok();
     }
     case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
     case B_psynch_mutexdrop: return psynch_mutexdrop(a[0]);

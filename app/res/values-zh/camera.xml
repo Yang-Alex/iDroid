@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="camera_title">Android 相机</string>
+    <string name="camera_close">返回 iOS</string>
+    <string name="camera_shutter">拍照</string>
+    <string name="camera_switch">切换镜头</string>
+    <string name="camera_retry">重试相机</string>
+    <string name="camera_opening">正在打开相机…</string>
+    <string name="camera_ready">实时相机 · 照片保存到 iDroidCamera</string>
+    <string name="camera_capturing">正在保存照片…</string>
+    <string name="camera_saved">已保存 %1$s\niOS 路径：/var/mobile/Media/iDroidCamera</string>
+    <string name="camera_saved_local">已保存 %1$s 至 iDroid 应用存储，暂时无法复制到 iOS。</string>
+    <string name="camera_permission">实时预览和拍照需要相机权限。点击“重试相机”授权。</string>
+    <string name="camera_error">相机不可用：%1$s。请点击重试。</string>
+    <string name="camera_no_device">没有可用的相机</string>
+</resources>

@@ -10,8 +10,10 @@ BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
 JAR="$SDK/platforms/android-36/android.jar"
 O=build/apk
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
+python3 scripts/prepare-apk-manifest.py "$O/AndroidManifest.xml"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
-"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$O/AndroidManifest.xml" \
+  --custom-package dev.idroid.panel --java "$O/gen" \
   "$O/res.zip"
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
 "$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
@@ -22,9 +24,17 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
-"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
+"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/preferences.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
+# Android's resolver serves the guest DNS-SD protocol inside the app sandbox.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror tools/dns-proxy.c -o "$O/lib/arm64-v8a/libidroiddns.so"
+(cd "$O" && zip -q base.apk lib/arm64-v8a/libidroiddns.so)
+if [ -f build/guest-camera/iDroidCameraBridge.dylib ]; then
+  mkdir -p "$O/assets/camera"
+  cp build/guest-camera/iDroidCameraBridge.dylib "$O/assets/camera/"
+  (cd "$O" && zip -q -r base.apk assets/camera)
+fi
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
@@ -71,8 +81,17 @@ else
 fi
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
-KS=build/debug.keystore
-[ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
-  -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+KS=${IDROID_KEYSTORE:-build/debug.keystore}
+if [ -n "${IDROID_KEYSTORE:-}" ]; then
+  [ -f "$KS" ] && [ -f "${IDROID_KEYSTORE_PASSWORD_FILE:-}" ] || {
+    echo 'Custom signing requires an existing keystore and IDROID_KEYSTORE_PASSWORD_FILE' >&2; exit 1;
+  }
+  "$BT/apksigner" sign --ks "$KS" --ks-key-alias "${IDROID_KEY_ALIAS:-idroid-dev}" \
+    --ks-pass "file:$IDROID_KEYSTORE_PASSWORD_FILE" \
+    --out "$O/idroid.apk" "$O/aligned.apk"
+else
+  [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
+    -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
+  "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+fi
 ls -l "$O/idroid.apk"

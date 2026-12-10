@@ -245,14 +245,14 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_semaphore_signal_all_trap: return threads::semaphore_signal(static_cast<uint32_t>(a[0]), true);
     case M_semaphore_wait_trap: return threads::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
     case M_semaphore_timedwait_trap:
+      if (a[2] >= 1000000000ull) return 18; // KERN_INVALID_VALUE
       return threads::semaphore_wait(static_cast<uint32_t>(a[0]),
                                      static_cast<int64_t>(static_cast<uint32_t>(a[1])) * 1000000000 + static_cast<uint32_t>(a[2]));
     case M_semaphore_wait_signal_trap:
-      threads::semaphore_signal(static_cast<uint32_t>(a[1]), false);
-      return threads::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
+      return threads::semaphore_wait_signal(static_cast<uint32_t>(a[0]), static_cast<uint32_t>(a[1]), -1);
     case M_semaphore_timedwait_signal_trap:
-      threads::semaphore_signal(static_cast<uint32_t>(a[1]), false);
-      return threads::semaphore_wait(static_cast<uint32_t>(a[0]),
+      if (a[3] >= 1000000000ull) return 18;
+      return threads::semaphore_wait_signal(static_cast<uint32_t>(a[0]), static_cast<uint32_t>(a[1]),
                                      static_cast<int64_t>(static_cast<uint32_t>(a[2])) * 1000000000 + static_cast<uint32_t>(a[3]));
     case M_swtch_pri: case M_swtch: case M_thread_switch:
       sched_yield();

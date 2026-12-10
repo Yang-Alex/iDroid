@@ -54,6 +54,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #include <unwind.h>
 
@@ -200,7 +201,51 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
+bool g_trace_display_events = false;  // independent, bounded slow/failing display diagnostics
+bool g_probe_display_events = false;  // separate opt-in: temporary alias reads of actual counters
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+
+// The opt-in terminal experiment owns SIGTERM only in this host. A fork/exec relay or
+// compile helper must retain its ordinary termination behavior, not inherit our mask.
+void cache_exit_fork_child() {
+  sigset_t term;
+  sigemptyset(&term);
+  sigaddset(&term, SIGTERM);
+  sigprocmask(SIG_UNBLOCK, &term, nullptr);
+}
+
+uint64_t cache_exit_now_ns() {
+  timespec now = {};
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+  return static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec;
+}
+
+// Called by sigwait's normal thread with no host lock, never by an async handler.
+// This is the FINAL library call: it permanently parks other entries, stops runtime
+// threads and attempts the changed-size cache checkpoint within its deadline. A live
+// GPU device normally makes may_exit=false even after a successful checkpoint. Nothing
+// is released here: the region and surface-RAM mappings live through _exit, so the IRQ
+// reader cannot see memory freed by a device destructor during terminal shutdown.
+[[noreturn]] void cache_exit_on_term() {
+  const uint64_t began = cache_exit_now_ns();
+  char line[256];
+  int size = snprintf(line, sizeof line,
+                      "gpu-host: cache-exit begin_mono_ns %llu timeout_ms 5000 terminal 1\n",
+                      (unsigned long long)began);
+  if (size > 0 && size < static_cast<int>(sizeof line))
+    (void)write(STDERR_FILENO, line, static_cast<size_t>(size));
+  const bool may_exit = rvg_quiesce_for_exit(5000);
+  const uint64_t ended = cache_exit_now_ns();
+  size = snprintf(line, sizeof line,
+                  "gpu-host: cache-exit end_mono_ns %llu elapsed_ns %llu may_exit %u "
+                  "save_success unknown; false_is_not_save_failure\n",
+                  (unsigned long long)ended,
+                  (unsigned long long)(began && ended >= began ? ended - began : 0),
+                  may_exit ? 1u : 0u);
+  if (size > 0 && size < static_cast<int>(sizeof line))
+    (void)write(STDERR_FILENO, line, static_cast<size_t>(size));
+  _exit(0);  // never exit(), destructors, another library call, or resume
+}
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -411,6 +456,14 @@ class Host {
         "version %u",
         RGFX_VERSION, (unsigned long long)(size_ >> 20), (unsigned long long)features_,
         features_ext_, (unsigned long long)taken_, info.version);
+    // DeviceInfo's first BOOL is the runtime's enabled pixel-interlock answer,
+    // also supplied to Metal's areRasterOrderGroupsSupported. The transport's
+    // FEATURES word is unrelated. Publish before listening so this same launch's
+    // app can select its guest options without probing another device/process.
+    if (info.version == RGFX_DEVICE_INFO_VERSION && info.flags[0] <= 1)
+      say("capabilities: raster-order-groups=%u", static_cast<unsigned>(info.flags[0]));
+    else
+      say("capabilities: raster-order-groups=unknown");
     // Surfaces in place need both of the device: its use of their pages, and a cache of its own.
     surfaces_in_place_ = ram_size_ != 0 && (features_ & RGFX_FEATURE_SURFACE_PAGES) &&
                          (features_ & RGFX_FEATURE_SURFACE_CACHE);
@@ -1926,6 +1979,10 @@ class Host {
                        color.store_action == 1 ? 'S' : color.store_action == 0 ? '-' : 'r',
                        desc.depth.texture_obj_id || desc.stencil.texture_obj_id ? "+ds" : "");
               text += one;
+              if (g_trace_draws && (desc.render_target_width || desc.render_target_height)) {
+                snprintf(one, sizeof one, " area%ux%u", desc.render_target_width, desc.render_target_height);
+                text += one;
+              }
               // The pass's other colour attachments, each with its index.
               for (uint32_t i = 1; g_trace_draws && i < desc.color_count && i < 8; i++) {
                 RgfxRenderPassColorAttachment more = {};
@@ -1935,8 +1992,11 @@ class Host {
                 std::lock_guard<std::mutex> tracing(trace_lock_);
                 auto f = formats_.find(more.texture_obj_id);
                 auto k = kinds_.find(more.texture_obj_id);
-                snprintf(one, sizeof one, "+%u#%llx/f%u%c/%c%c", i, (unsigned long long)(more.texture_obj_id & 0xffff),
+                auto size = sizes_.find(more.texture_obj_id);
+                snprintf(one, sizeof one, "+%u#%llx/f%u%c/%ux%u/%c%c", i, (unsigned long long)(more.texture_obj_id & 0xffff),
                          f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?',
+                         size != sizes_.end() ? size->second.first : 0,
+                         size != sizes_.end() ? size->second.second : 0,
                          more.load_action == 1 ? 'L' : more.load_action == 2 ? 'C' : '-',
                          more.store_action == 1 ? 'S' : more.store_action == 0 ? '-' : 'r');
                 text += one;
@@ -1977,6 +2037,29 @@ class Host {
                      it != sizes_.end() ? it->second.first : 0, it != sizes_.end() ? it->second.second : 0,
                      f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?');
             text += one;
+          } else if (g_trace_draws && h.tag == RGFX_OP_RENDER_SET_VIEWPORT && h.len >= sizeof h + 48) {
+            double d[6];  // The wire carries the bits of six f64 fields.
+            memcpy(d, record.data() + o + sizeof h, sizeof d);
+            char one[160];
+            snprintf(one, sizeof one, " v%.9g,%.9g+%.9gx%.9g/z%.9g..%.9g", d[0], d[1], d[2], d[3], d[4], d[5]);
+            text += one;
+          } else if (g_trace_draws && h.tag == RGFX_OP_RENDER_SET_VIEWPORTS && h.len >= sizeof h + 8) {
+            uint64_t count;
+            memcpy(&count, record.data() + o + sizeof h, sizeof count);
+            text += " viewports" + std::to_string(count);
+            const uint64_t available = (h.len - sizeof h - 8) / 48;
+            for (uint64_t i = 0; i < count && i < available && i < 16; ++i) {
+              double d[6];
+              memcpy(d, record.data() + o + sizeof h + 8 + i * sizeof d, sizeof d);
+              char one[176];
+              snprintf(one, sizeof one, " v%llu=%.9g,%.9g+%.9gx%.9g/z%.9g..%.9g",
+                       (unsigned long long)i, d[0], d[1], d[2], d[3], d[4], d[5]);
+              text += one;
+            }
+          } else if (g_trace_draws && h.tag == RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED && h.len >= sizeof h + 8) {
+            uint32_t enabled;
+            memcpy(&enabled, record.data() + o + sizeof h, sizeof enabled);
+            text += " viewport-transform" + std::to_string(enabled);
           } else if (g_trace_draws && h.tag == RGFX_OP_RENDER_SET_SCISSOR_RECT && h.len >= sizeof h + 32) {
             uint64_t d[4];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -2450,20 +2533,131 @@ class Host {
     return obj;
   }
 
-  int32_t display_wait(int fd, uint64_t name, uint64_t value, uint64_t timeout_ms, uint64_t* now) {
-    if (!display_event(name)) return kIOReturnNotReady;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    std::unique_lock<std::mutex> hold(lock_);
-    for (;;) {
-      auto it = events_.find(name);
-      if (it == events_.end()) return kIOReturnAborted;
-      *now = it->second.value;
-      if (*now >= value) return kIOReturnSuccess;
-      if (std::chrono::steady_clock::now() >= deadline) return kIOReturnTimeout;
-      changed_.wait_until(hold, std::min(deadline, std::chrono::steady_clock::now() +
-                                                       std::chrono::milliseconds(200)));
-      if (peer_gone(fd)) return kIOReturnAborted;
+  struct DisplayEventSnapshot {
+    bool known = false;
+    uint64_t value = 0, ring = 0, producer = 0, consumer = 0;
+    uint32_t armed = 0;
+  };
+
+  DisplayEventSnapshot display_event_snapshot(uint64_t name) {
+    DisplayEventSnapshot snapshot;
+    std::lock_guard<std::mutex> hold(lock_);
+    auto it = events_.find(name);
+    if (it != events_.end()) snapshot.known = true, snapshot.value = it->second.value;
+    snapshot.ring = display_complete_.load();
+    if (snapshot.ring) {
+      volatile uint8_t* ring = region_ + snapshot.ring;
+      snapshot.producer = load64(ring + kProducer);
+      snapshot.consumer = load64(ring + kConsumer);
+      snapshot.armed = load32(ring + kArmed);
     }
+    return snapshot;
+  }
+
+  struct DisplayEventProbe {
+    bool attempted = false, known = false;
+    int32_t transport = kIOReturnNotReady;
+    uint32_t status = RGFX_STATUS_NOT_FOUND;
+    uint64_t actual = 0;
+    double began_ms = 0, ended_ms = 0;
+  };
+
+  // Debug observation, never a signal: IMPORT replies with the runtime's signaled_value().
+  // A distinct short-lived alias preserves the existing display holder and is destroyed
+  // even where import is refused. The getter can confirm a Vulkan counter and perform
+  // noncoherent memory maintenance; the probe's interval/observer effects are not frame time.
+  DisplayEventProbe probe_display_event(uint64_t name) {
+    DisplayEventProbe probe;
+    auto ms = [] {
+      return std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    probe.began_ms = ms();
+    // Same order as display_event/event_unname: display lock, then briefly host lock.
+    // post() needs service_loop's host lock, so no host lock survives across either post.
+    std::lock_guard<std::mutex> display(display_lock_);
+    uint64_t obj = 0, listen = 0;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.exported || !display_queue_ ||
+          display_ids_ + 1 >= (uint64_t{1} << RGFX_CONTEXT_OBJ_ID_SHIFT)) {
+        probe.ended_ms = ms();
+        return probe;
+      }
+      obj = (static_cast<uint64_t>(display_context_) << RGFX_CONTEXT_OBJ_ID_SHIFT) | ++display_ids_;
+      listen = display_queue_;
+    }
+    probe.attempted = true;
+    std::vector<uint8_t> reply;
+    probe.transport = post(bytes_of(rgfxSharedEventImportMessage(obj, name, listen)),
+                           RGFX_EVT_SHARED_EVENT_VALUE, &reply);
+    RgfxObjectDestroy destroy = {};
+    destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
+    destroy.obj_id = obj;
+    post(bytes_of(destroy));  // does not change events_ cache or the original wait result
+    if (probe.transport == kIOReturnSuccess && reply.size() >= sizeof(RgfxSharedEventValue)) {
+      RgfxSharedEventValue value = {};
+      memcpy(&value, reply.data(), sizeof value);
+      probe.status = value.status;
+      probe.known = value.status == RGFX_STATUS_OK;
+      probe.actual = value.value;
+    }
+    probe.ended_ms = ms();
+    return probe;
+  }
+
+  void note_display_event(const char* phase, uint64_t name, uint64_t target, int32_t result,
+                          uint64_t copied, std::chrono::steady_clock::time_point began,
+                          const DisplayEventSnapshot& before, bool picture = false) {
+    const auto ended = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(ended - began).count();
+    if (ms <= 100 && result == kIOReturnSuccess && (!picture || copied)) return;
+    unsigned logged = display_events_logged_.load();
+    while (logged < 64 && !display_events_logged_.compare_exchange_weak(logged, logged + 1)) {}
+    if (logged >= 64) return;
+    const DisplayEventSnapshot after = display_event_snapshot(name);
+    const double began_ms = std::chrono::duration<double, std::milli>(began.time_since_epoch()).count();
+    // Observe only after the original outcome and cache snapshots are fixed, inside the
+    // same 64-sample budget. A query can see progress made during its explicit interval.
+    const DisplayEventProbe probe = g_probe_display_events && name && ms > 100 && !strcmp(phase, "wait")
+        ? probe_display_event(name) : DisplayEventProbe{};
+    say("display-events %s: name %llu target %llu began_ms %.3f elapsed_ms %.3f result %#x copied %llu cached %u:%llu->%u:%llu ring %#llx:%llu/%llu/a%u->%#llx:%llu/%llu/a%u probe %u/%u status %#x actual %llu rpc %#x span_ms %.3f..%.3f",
+        phase, (unsigned long long)name, (unsigned long long)target, began_ms, ms,
+        static_cast<uint32_t>(result), (unsigned long long)copied,
+        before.known ? 1u : 0u, (unsigned long long)before.value,
+        after.known ? 1u : 0u, (unsigned long long)after.value,
+        (unsigned long long)before.ring, (unsigned long long)before.producer,
+        (unsigned long long)before.consumer, before.armed,
+        (unsigned long long)after.ring, (unsigned long long)after.producer,
+        (unsigned long long)after.consumer, after.armed,
+        probe.attempted ? 1u : 0u, probe.known ? 1u : 0u, probe.status,
+        (unsigned long long)probe.actual, static_cast<uint32_t>(probe.transport), probe.began_ms, probe.ended_ms);
+  }
+
+  int32_t display_wait(int fd, uint64_t name, uint64_t value, uint64_t timeout_ms, uint64_t* now) {
+    const auto began = g_trace_display_events ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
+    const DisplayEventSnapshot before = g_trace_display_events ? display_event_snapshot(name)
+                                                              : DisplayEventSnapshot{};
+    // Preserve all original waits/return values; diagnostics run after their locks are released.
+    const int32_t result = [&]() -> int32_t {
+      if (!display_event(name)) return kIOReturnNotReady;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+      std::unique_lock<std::mutex> hold(lock_);
+      for (;;) {
+        auto it = events_.find(name);
+        if (it == events_.end()) return kIOReturnAborted;
+        *now = it->second.value;
+        if (*now >= value) return kIOReturnSuccess;
+        if (std::chrono::steady_clock::now() >= deadline) return kIOReturnTimeout;
+        changed_.wait_until(hold, std::min(deadline, std::chrono::steady_clock::now() +
+                                                         std::chrono::milliseconds(200)));
+        if (peer_gone(fd)) return kIOReturnAborted;
+      }
+    }();
+    if (g_trace_display_events) note_display_event("wait", name, value, result, 0, began, before);
+    return result;
   }
 
   int32_t display_signal(uint64_t name, uint64_t value) {
@@ -2493,6 +2687,17 @@ class Host {
   // swaps' thread of the compositor's process), each after the picture of the one before, so an
   // image that comes after this present's post is this present's.
   int32_t present(uint32_t surface, uint64_t* copied) {
+    const auto began = g_trace_display_events ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
+    const DisplayEventSnapshot before = g_trace_display_events ? display_event_snapshot(0)
+                                                              : DisplayEventSnapshot{};
+    const int32_t result = present_frame(surface, copied);
+    if (g_trace_display_events)
+      note_display_event("present(surface=target)", 0, surface, result, *copied, began, before, surface != 0);
+    return result;
+  }
+
+  int32_t present_frame(uint32_t surface, uint64_t* copied) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -2646,6 +2851,7 @@ class Host {
   bool display_failed_ = false;
   uint64_t display_ids_ = 1;  // the last id given in its context; 1 is its queue
   std::atomic<uint64_t> display_complete_{0};  // its completion ring's offset, 0 for none
+  std::atomic<unsigned> display_events_logged_{0};  // shared 64-line cap, slow waits/presents only
   uint64_t display_consumed_ = 0;              // the service thread's count of that ring
 
   int ram_fd_ = -1;        // the surface RAM's file
@@ -2676,6 +2882,7 @@ int main(int argc, char** argv) {
   const char* relay = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
+  bool cache_exit_on_sigterm = false;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -2690,6 +2897,12 @@ int main(int argc, char** argv) {
       g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--trace-draws")) {
       g_trace_draws = g_trace = g_verbose = true;
+    } else if (!strcmp(argv[arg], "--trace-display-events")) {
+      g_trace_display_events = true;
+    } else if (!strcmp(argv[arg], "--probe-display-events")) {
+      g_probe_display_events = true;
+    } else if (!strcmp(argv[arg], "--cache-exit-on-sigterm")) {
+      cache_exit_on_sigterm = true;
     } else if (!strcmp(argv[arg], "--env") && arg + 1 < argc) {
       // NAME=VALUE, set before the library is loaded: its own switches, for a boot's own run.
       char* pair = strdup(argv[++arg]);
@@ -2707,9 +2920,13 @@ int main(int argc, char** argv) {
       break;
     }
   }
+  if (g_probe_display_events && !g_trace_display_events) {
+    fprintf(stderr, "gpu-host: --probe-display-events requires --trace-display-events\n");
+    return 2;
+  }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--trace-display-events [--probe-display-events]] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -2718,6 +2935,10 @@ int main(int argc, char** argv) {
             "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
             "                   textures; every texture with the low bits of its object\n"
+            "  --trace-display-events  independent slow/failing display wait/present metadata (64 lines max)\n"
+            "  --probe-display-events  also query actual counters after slow waits; temporary alias, no signal\n"
+            "  --cache-exit-on-sigterm  terminal cache-save experiment: SIGTERM quiesces for up to 5s,\n"
+            "                           then _exit; cannot resume, result does not assert save success\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
@@ -2745,13 +2966,24 @@ int main(int argc, char** argv) {
     say("cannot listen on %s: %s", path, strerror(errno));
     return 1;
   }
-  // SIGUSR1 (the rings) and SIGUSR2 (the threads) are taken by one thread that waits for them
-  // (blocked in every other, from here).
+  // Block before DisplayOut/the library start any threads. The opt-in experiment also
+  // gives SIGTERM to the sigwait owner; ordinary startup/termination stays unchanged.
   sigset_t dump_set;
   sigemptyset(&dump_set);
   sigaddset(&dump_set, SIGUSR1);
   sigaddset(&dump_set, SIGUSR2);
-  pthread_sigmask(SIG_BLOCK, &dump_set, nullptr);
+  if (cache_exit_on_sigterm) {
+    if (pthread_atfork(nullptr, nullptr, cache_exit_fork_child) != 0) {
+      say("cache-exit: cannot preserve the forked children's SIGTERM behavior");
+      return 1;
+    }
+    sigaddset(&dump_set, SIGTERM);
+  }
+  const int masked = pthread_sigmask(SIG_BLOCK, &dump_set, nullptr);
+  if (masked && cache_exit_on_sigterm) {
+    say("cache-exit: cannot block SIGTERM (%s)", strerror(masked));
+    return 1;
+  }
   threads::install();
   static Host host;
   static DisplayOut display(say);
@@ -2760,6 +2992,7 @@ int main(int argc, char** argv) {
   std::thread([dump_set] {
     for (int sig;;)
       if (sigwait(&dump_set, &sig) == 0) {
+        if (sig == SIGTERM) cache_exit_on_term();
         if (sig == SIGUSR2) threads::dump_all();
         else host.dump();
       }

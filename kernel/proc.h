@@ -56,13 +56,18 @@ struct Cred {
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
-// settid: the calling thread takes uid/gid as its identity, or with both 0xffffffff goes
-// back to the process's. Errno-style result: 0, or EPERM (not the superuser, already
-// assuming one, or nothing to go back from).
+// The calling thread's explicit override (false, without touching out, if none).
+bool thread_identity(Cred* out);
+// Darwin KAUTH_UID_NONE/KAUTH_GID_NONE (-101), distinct from the -1 used by setreuid.
+inline constexpr uint32_t kNoIdentity = 0xffffff9bu;
+// settid: the calling thread takes uid/gid as its identity, or with uid kNoIdentity goes
+// back to the process's (gid is ignored). Errno-style result: 0, or EPERM (not the
+// superuser, already assuming one, or nothing to go back from).
 int assume_identity(uint32_t uid, uint32_t gid);
 // --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 extern const char* g_guest_env[16];
+extern char g_guest_env_only[256]; // legacy --only scope, independent of --log-only
 extern int g_nguest_env;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.

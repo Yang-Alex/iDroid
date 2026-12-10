@@ -29,7 +29,7 @@ import java.util.zip.ZipFile;
 final class Gpu {
     private static final String TAG = "iDroid";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
-    private static final String SOCKET = "@dev.idroid.panel.gpu";
+    private static String socket(Context c) { return "@" + c.getPackageName() + ".gpu"; }
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     static final String[] PROGRAMS = {"libgpuhost.so", "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
@@ -57,7 +57,7 @@ final class Gpu {
             cmd.add(host.getPath());
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-            Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+            Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", socket(c));
             ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(dir)
                     .redirectErrorStream(true)
@@ -97,7 +97,7 @@ final class Gpu {
         log.delete();
         Process p = null;
         try {
-            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
+            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", socket(c) + "-probe")
                     .directory(dir)
                     .redirectErrorStream(true)
                     .redirectOutput(log);
@@ -121,7 +121,7 @@ final class Gpu {
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
     private static List<String> options(Context c) {
         List<String> o = new ArrayList<>();
-        Collections.addAll(o, "--gpu", SOCKET, "--gpu-not", "cameracaptured",
+        Collections.addAll(o, "--gpu", socket(c), "--gpu-not", "cameracaptured",
                 "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",

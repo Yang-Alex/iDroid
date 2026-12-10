@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <string>
@@ -468,6 +469,34 @@ void add_accelerator() {
   g_nodes.push_back(std::move(n));
 }
 
+// The BSD socket/route backend is a virtual network stack. Publish its service
+// even when it has no IOKit-managed physical interfaces: InterfaceNamer opens
+// this object before publishing its initial quiescent state. Without it,
+// SCNetworkInterfaceCopyAll waits forever, blocking clients such as Settings.
+// Android continues to own Wi-Fi/radio configuration; no physical NIC is added.
+void add_network_stack() {
+  int parent = 0;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "IONetworkStack") return;
+    if (g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    top = std::max(top, g_nodes[i].id);
+  }
+  Node n;
+  n.name = n.cls = "IONetworkStack";
+  n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.parent = parent;
+  n.props.t = Value::kDict;
+  Value cls; cls.t = Value::kString; cls.s = n.cls;
+  n.props.dict.emplace_back("IOClass", std::move(cls));
+  Value provider; provider.t = Value::kString; provider.s = g_nodes[parent].cls;
+  n.props.dict.emplace_back("IOProviderClass", std::move(provider));
+  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -490,6 +519,7 @@ void load() {
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
+  add_network_stack();
   add_accelerator();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
@@ -884,6 +914,7 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
 void* show_swaps(void*) {
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
+  unsigned slow_events_logged = 0;  // --log frames, at most 64 structural samples
   for (;;) {
     Swap swap;
     {
@@ -910,10 +941,32 @@ void* show_swaps(void*) {
       continue;
     }
     const uint64_t taken_ms = frames_now_ms();
-    for (const SwapEvent& e : swap.waits)
-      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
+    for (const SwapEvent& e : swap.waits) {
+      const bool tracing = log_on(Log::kFrames);
+      const uint64_t began = tracing ? frames_now_ms() : 0;
+      const bool reached = gpu::event_wait(e.name, e.value, kSwapWaitMs);
+      if (!reached)
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
+      if (tracing) {
+        const uint64_t elapsed = frames_now_ms() - began;
+        if (elapsed > 100 && slow_events_logged < 64) {
+          ++slow_events_logged;
+          char held[384] = {};
+          size_t used = 0;
+          for (const SwapEvent& release : shown) {
+            if (used >= sizeof held - 1) break;
+            const int n = snprintf(held + used, sizeof held - used, "%s%llu:%llu",
+                                   used ? "," : "", (unsigned long long)release.name,
+                                   (unsigned long long)release.value);
+            if (n > 0) used += static_cast<size_t>(n);
+          }
+          logf("frames event-wait: swap %u surface %u name %llu target %llu began_ms %llu elapsed_ms %llu reached %u held-releases [%s]",
+               swap.id, swap.surface, (unsigned long long)e.name, (unsigned long long)e.value,
+               (unsigned long long)began, (unsigned long long)elapsed, reached ? 1u : 0u, held);
+        }
+      }
+    }
     bool copied = false;
     if (swap.surface) present(swap.id, swap.surface, true, &copied);
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ms);
@@ -1016,7 +1069,7 @@ struct HidService {
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
-struct { bool down; float x, y; } g_fingers[5];
+struct { bool down; float x, y; uint32_t edge_mask; } g_fingers[5];
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1163,10 +1216,13 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
   uint32_t change = phase == 1 ? kPosition : (kRange | kTouch);
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
-  // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
-  // only recognized for touches that began that way. 2 mm of the panel count as the rim.
+  // of the glass. Keep that contact's origin through its move and lift events: a
+  // system gesture must not become an ordinary touch once the finger leaves the rim.
+  // 2 mm of the panel count as the rim.
   constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
-  if (phase == 0 && (f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY)) change |= kFromEdgeTip;
+  if (phase == 0)
+    f.edge_mask = (f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY) ? kFromEdgeTip : 0;
+  change |= f.edge_mask;
   bool any = false;
   for (auto& g : g_fingers) any |= g.down;
 
@@ -1188,7 +1244,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   hand.x = f.x;
   hand.y = f.y;
   hand.transducer_type = kHand;
-  hand.event_mask = change & ~kFromEdgeTip;
+  hand.event_mask = change;
   uint32_t n = 1;
   for (uint32_t k = 0; k < 5; ++k) {
     auto& g = g_fingers[k];
@@ -1204,7 +1260,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     e.transducer_index = k + 1;
     e.transducer_type = kFinger;
     e.identity = k + 2;
-    e.event_mask = changed ? change : 0;
+    e.event_mask = (changed ? change : 0) | g.edge_mask;
     e.orientation_type = 2;  // quality: the values the firmware gives a finger event
     e.quality = e.density = e.irregularity = 1.0;
     e.major_radius = e.minor_radius = 5.0;
@@ -1213,10 +1269,12 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n].h.options = e.options;
     q[n++].e = e;
   }
+  hand.event_mask |= hand.child_event_mask & kFromEdgeTip;
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
   hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+  if (phase == 2) f.edge_mask = 0;  // the lift still carries it; the next contact starts fresh
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -1258,36 +1316,43 @@ bool accepting(const std::string& cls) {
 }
 
 // The layout properties of an IOSurface creation dictionary.
-uint64_t num_of(const Value& d, const char* key) {
+template <typename T>
+bool surface_number(const Value& d, const char* key, T* out, bool nonzero = false) {
   const Value* v = d.get(key);
-  return v && v->t == Value::kNumber ? v->num : 0;
+  if (!v) return true;
+  if (v->t != Value::kNumber || v->num > static_cast<uint64_t>(INT64_MAX) ||
+      v->num > std::numeric_limits<T>::max() || (nonzero && !v->num)) return false;
+  *out = static_cast<T>(v->num);
+  return true;
 }
 
 bool surface_props(const std::string& ser, iosurface::Props* p) {
   Value d;
   if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
   *p = {};
-  p->width = num_of(d, "IOSurfaceWidth");
-  p->height = num_of(d, "IOSurfaceHeight");
-  p->bytes_per_row = num_of(d, "IOSurfaceBytesPerRow");
-  p->alloc_size = num_of(d, "IOSurfaceAllocSize");
-  p->pixel_format = static_cast<uint32_t>(num_of(d, "IOSurfacePixelFormat"));
-  p->cache_mode = static_cast<uint32_t>(num_of(d, "IOSurfaceCacheMode"));
-  p->bytes_per_element = static_cast<uint16_t>(num_of(d, "IOSurfaceBytesPerElement"));
-  p->element_width = static_cast<uint8_t>(num_of(d, "IOSurfaceElementWidth"));
-  p->element_height = static_cast<uint8_t>(num_of(d, "IOSurfaceElementHeight"));
-  if (const Value* planes = d.get("IOSurfacePlaneInfo"); planes && planes->t == Value::kArray) {
+  if (!surface_number(d, "IOSurfaceWidth", &p->width) ||
+      !surface_number(d, "IOSurfaceHeight", &p->height) ||
+      !surface_number(d, "IOSurfaceBytesPerRow", &p->bytes_per_row) ||
+      !surface_number(d, "IOSurfaceAllocSize", &p->alloc_size) ||
+      !surface_number(d, "IOSurfaceOffset", &p->offset) ||
+      !surface_number(d, "IOSurfacePixelFormat", &p->pixel_format) ||
+      !surface_number(d, "IOSurfaceCacheMode", &p->cache_mode) ||
+      !surface_number(d, "IOSurfaceBytesPerElement", &p->bytes_per_element, true) ||
+      !surface_number(d, "IOSurfaceElementWidth", &p->element_width, true) ||
+      !surface_number(d, "IOSurfaceElementHeight", &p->element_height, true)) return false;
+  if (const Value* planes = d.get("IOSurfacePlaneInfo")) {
+    if (planes->t != Value::kArray || planes->arr.size() > 4) return false;
     for (const Value& pl : planes->arr) {
-      if (p->plane_count >= 4 || pl.t != Value::kDict) break;
+      if (pl.t != Value::kDict) return false;
       iosurface::Plane& o = p->planes[p->plane_count++];
-      o.width = num_of(pl, "IOSurfacePlaneWidth");
-      o.height = num_of(pl, "IOSurfacePlaneHeight");
-      o.offset = num_of(pl, "IOSurfacePlaneOffset");
-      o.bytes_per_row = num_of(pl, "IOSurfacePlaneBytesPerRow");
-      o.size = num_of(pl, "IOSurfacePlaneSize");
-      o.bytes_per_element = static_cast<uint16_t>(num_of(pl, "IOSurfacePlaneBytesPerElement"));
-      o.element_width = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementWidth"));
-      o.element_height = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementHeight"));
+      if (!surface_number(pl, "IOSurfacePlaneWidth", &o.width) ||
+          !surface_number(pl, "IOSurfacePlaneHeight", &o.height) ||
+          !surface_number(pl, "IOSurfacePlaneOffset", &o.offset) ||
+          !surface_number(pl, "IOSurfacePlaneBytesPerRow", &o.bytes_per_row) ||
+          !surface_number(pl, "IOSurfacePlaneSize", &o.size) ||
+          !surface_number(pl, "IOSurfacePlaneBytesPerElement", &o.bytes_per_element, true) ||
+          !surface_number(pl, "IOSurfacePlaneElementWidth", &o.element_width, true) ||
+          !surface_number(pl, "IOSurfacePlaneElementHeight", &o.element_height, true)) return false;
     }
   }
   return true;

@@ -1,6 +1,7 @@
 package dev.idroid.panel;
 
 import android.view.Surface;
+import java.io.File;
 
 /**
  * The panel's pictures with no copy (app/jni/display.c, kernel/display_link.h): the buffers the
@@ -11,6 +12,13 @@ import android.view.Surface;
 final class DisplayLink {
     /** Whether this device has it. */
     static final boolean LOADED = load();
+
+    /** Debug only: explicitly create present-trace.enable before app launch to capture fences. */
+    static void diagnostics(File files) {
+        if (LOADED && new File(files, "present-trace.enable").isFile()) {
+            startDiagnostics(new File(files, "present-trace.csv").getAbsolutePath());
+        }
+    }
 
     private static boolean load() {
         try {
@@ -47,6 +55,8 @@ final class DisplayLink {
     }
 
     private static native void setSurface(Surface surface);
+
+    private static native void startDiagnostics(String path);
 
     private static native void setFrameRate(float hz);
 

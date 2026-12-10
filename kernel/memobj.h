@@ -1,5 +1,7 @@
 // Mach memory entries (named memory objects) shared between processes: each is a backing
-// file in /.ikernel-shm/mem-<id> whose metadata sits in the shared arena.
+// file in /.ikernel-shm/mem-<id> whose metadata sits in the shared arena. Exports
+// of existing MAP_SHARED files retain their actual file object and offset; a
+// namespace-local descriptor keeper preserves them across unlink/creator exit.
 //
 // Mutable entries (MAP_MEM_VM_SHARE / NAMED_CREATE) are mapped MAP_SHARED so writes are
 // visible across processes. Immutable CoW snapshot entries (MAP_MEM_VM_COPY / large
@@ -11,8 +13,13 @@
 
 namespace idroid::memobj {
 
-// Creates the shared table (first process, before any fork).
+// Creates the shared table and descriptor keeper (first process, before any guest fork).
 void init();
+
+// Places an anonymous shared object in an already reserved guest range. Retains
+// actual backing from creation so later Mach exports and preexisting fork aliases
+// remain the same object. Returns MAP_FAILED with native errno on failure.
+void* map_shared_anonymous(uint64_t addr, uint64_t size, int prot, bool no_reserve);
 
 // mach_make_memory_entry_64. *size in/out; returns a kern_return_t and the new entry's
 // send right name in *name.
@@ -31,7 +38,9 @@ int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t
           int* cur, int* max);
 
 // mach_vm_copy within this task: uses zero-copy CoW for large page-aligned non-overlapping
-// copies, falling back to memmove otherwise. Returns a kern_return_t.
+// copies into private writable destinations, falling back to memmove otherwise
+// (shared destinations must retain their backing and update every alias).
+// Returns a kern_return_t.
 int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
 
 // Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected

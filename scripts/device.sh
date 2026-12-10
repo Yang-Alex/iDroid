@@ -14,7 +14,7 @@
 # run from there as the app's user (run-as may execute the app's files, the app itself may
 # not), beside the package's.
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
-PKG=dev.idroid.panel
+PKG=${IDROID_PACKAGE:-dev.idroid.panel}
 STAGE=/data/local/tmp/idroid
 if [ "${IDROID_TARGET:-shell}" = app ]; then
   D=/data/user/0/$PKG/files

@@ -19,10 +19,11 @@ enum class Log : uint32_t {
 };
 
 extern uint32_t g_log_mask;
-// --only PROG,PROG: the detailed kinds (trap, enter, vm, path) only in these programs.
+// --only / --log-only PROG,PROG: restrict detailed kinds (trap, enter, vm, path).
+// Only legacy --only also limits --guest-env injection (see g_guest_env_only).
 extern char g_log_only[256];
 uint32_t g_log_full_mask();
-// Called when a process takes on a program: applies --only.
+// Called when a process takes on a program: applies the detailed-log filter.
 void log_program(const char* base);
 // The kernel's own log descriptor (a dup of the host stderr at a high number); the guest
 // cannot close or replace it.

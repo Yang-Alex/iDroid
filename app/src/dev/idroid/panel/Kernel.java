@@ -47,10 +47,27 @@ final class Kernel {
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer
-        cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
+        cmd.addAll(GuestNetwork.start(c, home));
+        java.util.List<String> rendering = Gpu.start(c, home);
+        cmd.addAll(rendering);
+        // QuartzCore's CPU renderer cannot pool asynchronous offscreen surfaces
+        // here (push_surface in ogl-context.cpp). Home transitions need the
+        // synchronous path, which still renders their animation.
+        if (rendering.isEmpty()) {
+            cmd.add("--guest-env");
+            cmd.add("CA_DISABLE_ASYNCHRONOUS=1");
+        }
         cmd.addAll(lines(new File(home, "ikernel.args")));
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
-        if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
+        if (program.isEmpty()) {
+            // Real Unix sockets let launchd log before its later ASL reinit,
+            // which libplatform treats as fatal ("asl fd already initialized").
+            // Use libplatform's supported switch for this initial process.
+            // This is not a --guest-env override for every spawned program.
+            cmd.add("-e");
+            cmd.add("ASL_DISABLE=1");
+            cmd.add("/sbin/launchd");
+        } else cmd.addAll(program);
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
@@ -116,7 +133,10 @@ final class Kernel {
             if (pid == self) continue;
             try {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
-                boolean ours = exe.endsWith("/libikernel.so");
+                // An APK update can unlink the executable of an older runtime.
+                // Those processes must not keep serving the panel after an update.
+                if (exe.endsWith(" (deleted)")) exe = exe.substring(0, exe.length() - 10);
+                boolean ours = exe.endsWith("/libikernel.so") || exe.endsWith("/" + GuestNetwork.PROGRAM);
                 for (String program : Gpu.PROGRAMS) ours |= exe.endsWith("/" + program);
                 if (ours) android.os.Process.killProcess(pid);
             } catch (ErrnoException x) {

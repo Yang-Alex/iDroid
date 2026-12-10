@@ -319,7 +319,7 @@ ThreadHost* current_thread() {
 
 void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.
-  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+  for (int i = 0; i < 64 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
     uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
     logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
     if (next <= fp) break;
@@ -449,6 +449,9 @@ bool probe_hit(ucontext_t* uc) {
         logf("  [x%d+%#llx] = %#llx%s%#llx", p.reg, (unsigned long long)p.off, (unsigned long long)v,
              p.off2 != INT64_MIN ? " -> " : " ", (unsigned long long)v2);
       }
+      // Probe hits are explicitly bounded by their requested count. Capture the
+      // caller chain too, so repeated delegate notifications can be attributed.
+      log_guest_frames(m.regs[29]);
       poke(p.addr, p.orig);
       p.armed = false;
       if (--p.hits_left > 0 && !is_branch(p.orig)) {
@@ -473,6 +476,17 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+  // JIT instructions have no file backing to inspect after the process exits.
+  // Read only a bounded instruction window through the existing fault-safe reader.
+  if (sig == SIGILL && !(m.pc & 3)) {
+    for (int offset = -32; offset <= 64; offset += 16) {
+      uint64_t address = m.pc + offset;
+      uint32_t words[4];
+      if (!read_guest(address, words, sizeof words)) continue;
+      logf("  code %#llx: %08x %08x %08x %08x", (unsigned long long)address,
+           words[0], words[1], words[2], words[3]);
+    }
+  }
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
@@ -677,7 +691,7 @@ void install_signal_handlers() {
 }
 
 void install_seccomp() {
-  // Trap every syscall whose pc is in [4 GiB, 64 GiB): the guest's code.
+  // Trap syscalls from the entire reserved guest VA, including high JSC code.
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
       BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 2),

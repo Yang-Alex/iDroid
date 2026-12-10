@@ -8,6 +8,10 @@ for src in tests/guest/*.c tests/guest/*.m; do
   name=$(basename "${src%.*}")
   extra=
   case "$name" in
+    metalcaps) extra="-framework Metal" ;;
+    neturl) extra="-framework SystemConfiguration -framework Security" ;;
+    scstate) extra="-framework SystemConfiguration" ;;
+    surfaceipc|surfacelayout) extra="-framework CoreFoundation -framework IOSurface" ;;
     metaldev) extra="-framework Metal" ;;
     tone) extra="-framework AVFAudio" ;;
     atxwrite) extra="-framework CoreGraphics -framework ImageIO -framework IOSurface" ;;

@@ -19,6 +19,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "kevent.h"
+#include "shm.h"
 
 
 namespace idroid::threads {
@@ -343,19 +344,71 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
 // ---- semaphores ------------------------------------------------------------------
 
 struct Sem {
-  std::atomic<int32_t> count{0};
-  std::atomic<int32_t> waiters{0};
-  bool used = false;
+  std::atomic<uint32_t> seq;
+  uint64_t generation;
+  int64_t count;
+  uint32_t port, pins, head, tail;
+  int32_t owner;
+  bool used, active, senders, lifo;
+  uint32_t operations[ipc::kMaxTasks];
 };
 constexpr int kMaxSems = 8192;
-Sem g_sems[kMaxSems];
-std::atomic<int> g_next_sem{1};
-Lock g_sem_lock;
+constexpr int kMaxSemWaits = 32768;
+struct SemWait {
+  uint64_t handle;
+  uint32_t prev, next;
+  int32_t task, pid;
+  bool used, queued, granted;
+};
+struct SemTable {
+  shm::Lock lock;
+  uint64_t generation;
+  uint32_t next_sem, next_wait;
+  int32_t task_pid[ipc::kMaxTasks];
+  Sem sems[kMaxSems];
+  SemWait waits[kMaxSemWaits];
+};
+SemTable* g_sem;
 
-Sem* sem_of(uint32_t name) {
-  uint64_t i = 0;
-  if (ipc::kobject_of(name, &i) != mig::Kobj::kSemaphore) return nullptr;
-  return i < kMaxSems && g_sems[i].used ? &g_sems[i] : nullptr;
+Sem* semaphore_object(uint64_t handle) { // shared semaphore lock held
+  uint32_t index = handle & (kMaxSems - 1);
+  if (!g_sem || !index) return nullptr;
+  Sem& s = g_sem->sems[index];
+  return s.used && s.generation == (handle >> 13) ? &s : nullptr;
+}
+void unlink_sem_wait(Sem& s, uint32_t index) {
+  SemWait& w = g_sem->waits[index];
+  if (!w.queued) return;
+  if (w.prev) g_sem->waits[w.prev].next = w.next; else s.head = w.next;
+  if (w.next) g_sem->waits[w.next].prev = w.prev; else s.tail = w.prev;
+  w.prev = w.next = 0; w.queued = false;
+}
+bool retire_sem(Sem& s) {
+  if (s.senders || s.pins) return false;
+  s.active = s.used = false;
+  return true;
+}
+void sem_unpin(uint64_t handle, int task, int pid, uint32_t waiting = 0) {
+  uint32_t port = 0;
+  {
+    shm::Hold h(g_sem->lock);
+    Sem* s = semaphore_object(handle);
+    if (!s || g_sem->task_pid[task] != pid || !s->operations[task]) return;
+    if (waiting) {
+      SemWait& w = g_sem->waits[waiting];
+      if (w.used && w.handle == handle && w.task == task && w.pid == pid) {
+        unlink_sem_wait(*s, waiting); w.used = false;
+      }
+    }
+    --s->operations[task]; --s->pins;
+    if (retire_sem(*s)) port = s->port;
+  }
+  // Never acquire IPC while holding the shared semaphore lock.
+  if (port) ipc::semaphore_reclaim(port, handle);
+}
+int64_t sem_now_ns() {
+  timespec now{}; clock_gettime(CLOCK_MONOTONIC, &now);
+  return static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
 }
 
 }  // namespace
@@ -381,10 +434,6 @@ void reset_after_fork() {
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
   threads_retired_reset();
-  for (auto& sm : g_sems)
-    if (sm.used) sm.used = false;
-  g_next_sem.store(1);
-  new (&g_sem_lock) Lock();
 }
 
 void kill_others() {
@@ -491,81 +540,221 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
   }
 }
 
-uint32_t semaphore_create(int32_t value) {
-  int i = -1;
-  {
-    Hold h(g_sem_lock);
-    for (int k = 0; k < kMaxSems - 1 && i < 0; ++k) {
-      int cand = 1 + (g_next_sem.load() - 1 + k) % (kMaxSems - 1);
-      if (!g_sems[cand].used) i = cand;
-    }
-    if (i < 0) return 0;
-    g_next_sem.store(i + 1);
-    g_sems[i].count.store(value);
-    g_sems[i].waiters.store(0);
-    g_sems[i].used = true;
-  }
-  return ipc::kobject_port(mig::Kobj::kSemaphore, static_cast<uint64_t>(i));
+void semaphore_init() {
+  g_sem = shm::make<SemTable>();
 }
 
-// semaphore_destroy: waiters are woken (they see the semaphore gone), the port dies.
-uint64_t semaphore_destroy(uint32_t name) {
-  uint64_t i = 0;
-  if (ipc::kobject_of(name, &i) != mig::Kobj::kSemaphore || i >= kMaxSems || !g_sems[i].used) return 15;
-  {
-    Hold h(g_sem_lock);
-    g_sems[i].used = false;
+int semaphore_allocate(int owner, int32_t policy, int32_t value, uint64_t* handle) {
+  if (!g_sem) return 6;
+  shm::Hold h(g_sem->lock);
+  if (g_sem->generation == (UINT64_MAX >> 13)) return 6; // never wrap a stale handle
+  for (int k = 0; k < kMaxSems - 1; ++k) {
+    uint32_t index = 1 + (g_sem->next_sem++ % (kMaxSems - 1));
+    Sem& s = g_sem->sems[index];
+    if (s.used) continue;
+    s.generation = ++g_sem->generation;
+    s.count = value; s.port = s.pins = s.head = s.tail = 0;
+    s.owner = owner; s.used = s.active = s.senders = true; s.lifo = policy & 2;
+    s.seq.fetch_add(1, std::memory_order_release);
+    *handle = (s.generation << 13) | index;
+    return 0;
   }
-  g_sems[i].count.fetch_add(1 << 20);
-  futex(&g_sems[i].count, FUTEX_WAKE_PRIVATE, INT_MAX);
-  ipc::kobject_destroy(name);
-  ipc::port_deallocate(name);  // the request moves the caller's right (semaphore_consume_ref_t)
+  return 6;
+}
+
+void semaphore_bind(uint64_t handle, uint32_t port) {
+  shm::Hold h(g_sem->lock);
+  if (Sem* s = semaphore_object(handle)) s->port = port;
+}
+
+int semaphore_pin(uint64_t handle, int task, int pid) {
+  if (!g_sem || task < 0 || task >= ipc::kMaxTasks) return 20;
+  shm::Hold h(g_sem->lock);
+  Sem* s = semaphore_object(handle);
+  if (!s || (g_sem->task_pid[task] && g_sem->task_pid[task] != pid)) return 20;
+  if (s->pins == UINT32_MAX || s->operations[task] == UINT32_MAX) return 6;
+  g_sem->task_pid[task] = pid;
+  ++s->pins; ++s->operations[task];
+  return 0;
+}
+
+bool semaphore_no_senders(uint64_t handle) {
+  if (!g_sem) return true;
+  shm::Hold h(g_sem->lock);
+  Sem* s = semaphore_object(handle);
+  if (!s) return true;
+  s->senders = false;
+  return retire_sem(*s); // active pinned waiters are not aborted by no-senders
+}
+
+bool semaphore_deactivate(uint64_t handle, int owner) {
+  if (!g_sem) return false;
+  shm::Hold h(g_sem->lock);
+  Sem* s = semaphore_object(handle);
+  if (!s || s->owner != owner) return false;
+  s->owner = -1; s->active = false;
+  shm::wake_all(&s->seq);
+  return true;
+}
+
+void semaphore_port_died(uint64_t handle) {
+  if (!g_sem) return;
+  shm::Hold h(g_sem->lock);
+  if (Sem* s = semaphore_object(handle)) {
+    s->owner = -1; s->active = s->senders = false;
+    shm::wake_all(&s->seq);
+    retire_sem(*s);
+  }
+}
+
+void semaphore_task_gone(int task, void (*reclaim)(uint32_t, uint64_t)) {
+  if (!g_sem || task < 0 || task >= ipc::kMaxTasks) return;
+  struct Dead { uint32_t port; uint64_t handle; } dead[kMaxSems];
+  int count = 0;
+  {
+    shm::Hold h(g_sem->lock);
+    // A killed process cannot unpin its own blocked calls. Reap only its exact epoch.
+    int pid = g_sem->task_pid[task];
+    for (uint32_t i = 1; i < kMaxSemWaits; ++i) {
+      SemWait& w = g_sem->waits[i];
+      if (!w.used || w.task != task || w.pid != pid) continue;
+      if (Sem* s = semaphore_object(w.handle)) unlink_sem_wait(*s, i);
+      w.used = false;
+    }
+    for (uint32_t i = 1; i < kMaxSems; ++i) {
+      Sem& s = g_sem->sems[i];
+      if (!s.used || !s.operations[task]) continue;
+      s.pins -= s.operations[task]; s.operations[task] = 0;
+      if (retire_sem(s)) dead[count++] = {s.port, (s.generation << 13) | i};
+    }
+    g_sem->task_pid[task] = 0;
+  }
+  // IPC already held by task_destroy; callback takes no IPC lock and no Sem lock remains.
+  for (int i = 0; i < count; ++i) reclaim(dead[i].port, dead[i].handle);
+}
+
+// Shared semaphore lock held. Return a sequence word to wake outside the lock.
+static int signal_sem_locked(Sem& s, bool all, std::atomic<uint32_t>** wake) {
+  if (!s.active) return 37;
+  if (s.head) {
+    do {
+      uint32_t index = s.lifo ? s.tail : s.head;
+      unlink_sem_wait(s, index); g_sem->waits[index].granted = true;
+    } while (all && s.head);
+    s.seq.fetch_add(1, std::memory_order_release); *wake = &s.seq;
+  } else if (!all) {
+    if (s.count == INT64_MAX) return 6;
+    ++s.count;
+  }
   return 0;
 }
 
 uint64_t semaphore_signal(uint32_t name, bool all) {
-  Sem* s = sem_of(name);
-  if (!s) return 15;  // KERN_INVALID_NAME
-  if (all) {
-    int w = s->waiters.load();
-    if (w > 0) s->count.fetch_add(w);
-    futex(&s->count, FUTEX_WAKE_PRIVATE, INT_MAX);
-  } else {
-    s->count.fetch_add(1);
-    futex(&s->count, FUTEX_WAKE_PRIVATE, 1);
+  uint64_t handle = 0; int pid = 0, task = ipc::current_task();
+  int kr = ipc::semaphore_acquire(name, &handle, &pid);
+  if (kr) return kr;
+  std::atomic<uint32_t>* wake = nullptr;
+  {
+    shm::Hold h(g_sem->lock);
+    Sem* s = semaphore_object(handle);
+    if (!s || g_sem->task_pid[task] != pid || !s->operations[task]) kr = 37;
+    else kr = signal_sem_locked(*s, all, &wake);
   }
-  return 0;
+  if (wake) shm::futex_wake_all(wake);
+  sem_unpin(handle, task, pid);
+  return kr;
+}
+
+static uint64_t semaphore_wait_pinned(uint64_t handle, int task, int pid, int64_t timeout_ns,
+                                      uint64_t signal_handle = 0) {
+  int kr = 0;
+  int64_t now = sem_now_ns();
+  int64_t deadline = timeout_ns < 0 ? INT64_MAX :
+      (timeout_ns > INT64_MAX - now ? INT64_MAX : now + timeout_ns);
+  uint32_t waiting = 0;
+  bool interrupted = false;
+  while (true) {
+    uint32_t seq = 0;
+    int64_t left = -1;
+    bool pending = false;
+    std::atomic<uint32_t>* wake = nullptr;
+    {
+      shm::Hold h(g_sem->lock);
+      Sem* s = semaphore_object(handle);
+      if (!s || g_sem->task_pid[task] != pid || !s->operations[task]) kr = 37;
+      else if (waiting && g_sem->waits[waiting].granted) kr = 0;
+      else if (!s->active) kr = 37;
+      else if (interrupted) kr = 14;
+      else if (!waiting && s->count > 0) { --s->count; kr = 0; }
+      else {
+        if (timeout_ns >= 0) left = deadline - sem_now_ns();
+        if (timeout_ns >= 0 && left <= 0) kr = 49;
+        else {
+          if (!waiting) {
+            for (int k = 0; k < kMaxSemWaits - 1; ++k) {
+              uint32_t index = 1 + (g_sem->next_wait++ % (kMaxSemWaits - 1));
+              SemWait& w = g_sem->waits[index];
+              if (w.used) continue;
+              w = {handle, s->tail, 0, task, pid, true, true, false};
+              if (s->tail) g_sem->waits[s->tail].next = index; else s->head = index;
+              s->tail = index; waiting = index; break;
+            }
+          }
+          if (!waiting) kr = 6;
+          else pending = true;
+        }
+      }
+      // Register/debit the wait FIRST, then signal the other pinned object atomically.
+      if (signal_handle) {
+        Sem* other = semaphore_object(signal_handle);
+        int signaled = other && g_sem->task_pid[task] == pid && other->operations[task] ?
+            signal_sem_locked(*other, false, &wake) : 37;
+        if (pending && signaled) { kr = signaled; pending = false; }
+        signal_handle = 0;
+      }
+      if (pending) seq = s->seq.load(std::memory_order_acquire);
+      else if (s && waiting) {
+        // Resolve timeout/interruption versus grant under the SAME lock. A signal
+        // after this terminal decision must not donate a credit to a retiring waiter.
+        SemWait& w = g_sem->waits[waiting];
+        if (w.used && w.handle == handle && w.task == task && w.pid == pid)
+          unlink_sem_wait(*s, waiting);
+      }
+    }
+    if (wake) shm::futex_wake_all(wake);
+    if (!pending) break;
+    // A self wait-signal may have granted this record in the same lock hold.
+    {
+      shm::Hold h(g_sem->lock);
+      if (waiting && g_sem->waits[waiting].used && g_sem->waits[waiting].handle == handle &&
+          g_sem->waits[waiting].granted) continue;
+    }
+    timespec rel{}, *tp = nullptr;
+    if (left >= 0) { rel = {static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)}; tp = &rel; }
+    uint32_t index = handle & (kMaxSems - 1);
+    // A concurrent grant wins over interruption: check it again under the lock.
+    interrupted = futex(&g_sem->sems[index].seq, FUTEX_WAIT, seq, tp) < 0 && errno == EINTR;
+  }
+  sem_unpin(handle, task, pid, waiting);
+  return kr;
 }
 
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
-  Sem* s = sem_of(name);
-  if (!s) return 15;
-  struct timespec deadline;
-  if (timeout_ns >= 0) {
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout_ns / 1000000000;
-    deadline.tv_nsec += timeout_ns % 1000000000;
-    if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
-  }
-  while (true) {
-    int32_t c = s->count.load(std::memory_order_acquire);
-    if (c > 0) {
-      if (s->count.compare_exchange_weak(c, c - 1, std::memory_order_acquire)) return 0;
-      continue;
-    }
-    struct timespec rel, *tp = nullptr;
-    if (timeout_ns >= 0) {
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      int64_t left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
-      if (left <= 0) return 49;  // KERN_OPERATION_TIMED_OUT
-      rel = {static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)};
-      tp = &rel;
-    }
-    s->waiters.fetch_add(1);
-    futex(&s->count, FUTEX_WAIT_PRIVATE, c, tp);
-    s->waiters.fetch_sub(1);
-  }
+  uint64_t handle = 0; int pid = 0, task = ipc::current_task();
+  int kr = ipc::semaphore_acquire(name, &handle, &pid);
+  return kr ? static_cast<uint64_t>(kr) : semaphore_wait_pinned(handle, task, pid, timeout_ns);
+}
+
+uint64_t semaphore_wait_signal(uint32_t wait, uint32_t signal, int64_t timeout_ns) {
+  uint64_t signaled = 0, handle = 0; int pid = 0, wait_pid = 0, task = ipc::current_task();
+  // XNU validates both capabilities before doing either operation.
+  int kr = ipc::semaphore_acquire(signal, &signaled, &pid);
+  if (kr) return kr;
+  kr = ipc::semaphore_acquire(wait, &handle, &wait_pid);
+  uint64_t result = kr ? static_cast<uint64_t>(kr) :
+      semaphore_wait_pinned(handle, task, wait_pid, timeout_ns, signaled);
+  sem_unpin(signaled, task, pid);
+  return result;
 }
 
 }  // namespace idroid::threads

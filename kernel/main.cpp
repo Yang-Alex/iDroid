@@ -36,7 +36,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--scratch DIR] "
+          "[--scratch DIR] [--guest-env KEY=VALUE]... [--log-only PROGRAM,... | --only PROGRAM,...] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -125,7 +125,12 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
-    else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--only") && i + 1 < argc) {
+      snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
+      snprintf(proc::g_guest_env_only, sizeof proc::g_guest_env_only, "%s", argv[i]);
+    }
+    else if (!strcmp(argv[i], "--log-only") && i + 1 < argc)
+      snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
   if (!root || i >= argc) usage();
@@ -155,6 +160,7 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  threads::semaphore_init();
   memobj::init();
   iosurface::init();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.

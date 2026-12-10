@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="camera_title">Android camera</string>
+    <string name="camera_close">Return to iOS</string>
+    <string name="camera_shutter">Take photo</string>
+    <string name="camera_switch">Switch camera</string>
+    <string name="camera_retry">Retry camera</string>
+    <string name="camera_opening">Opening camera…</string>
+    <string name="camera_ready">Live camera · Photos saved in iDroidCamera</string>
+    <string name="camera_capturing">Saving photo…</string>
+    <string name="camera_saved">Saved %1$s\nAvailable in iOS: /var/mobile/Media/iDroidCamera</string>
+    <string name="camera_saved_local">Saved %1$s in iDroid app storage. iOS copy unavailable.</string>
+    <string name="camera_permission">Camera permission is needed for live preview and photos. Tap Retry to grant access.</string>
+    <string name="camera_error">Camera unavailable: %1$s. Tap Retry.</string>
+    <string name="camera_no_device">No camera is available</string>
+</resources>

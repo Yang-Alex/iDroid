@@ -113,7 +113,30 @@ bool local(uint32_t id, Local* out) {
   return false;
 }
 
-uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+constexpr uint64_t kMaxAllocation = 1ull << 31;
+bool add_size(uint64_t a, uint64_t b, uint64_t* out) {
+  if (a > kMaxAllocation || b > kMaxAllocation - a) return false;
+  *out = a + b;
+  return true;
+}
+bool multiply_size(uint64_t a, uint64_t b, uint64_t* out) {
+  if (a && b > kMaxAllocation / a) return false;
+  *out = a * b;
+  return true;
+}
+bool align_size(uint64_t value, uint64_t alignment, uint64_t* out) {
+  const uint64_t extra = value % alignment ? alignment - value % alignment : 0;
+  return add_size(value, extra, out);
+}
+uint64_t elements(uint64_t pixels, uint64_t extent) {
+  return pixels / extent + (pixels % extent != 0);
+}
+bool row_size(uint64_t width, uint64_t ew, uint64_t bpe, uint64_t* row) {
+  uint64_t minimum;
+  if (!multiply_size(elements(width, ew), bpe, &minimum)) return false;
+  if (!*row) return align_size(minimum, 64, row);
+  return *row >= minimum && *row <= kMaxAllocation;
+}
 
 // Fills in what the creator left out, the way IOSurface derives it.
 bool layout(Props& p) {
@@ -126,7 +149,7 @@ bool layout(Props& p) {
     bool ten = (p.pixel_format >> 24) == 'x';
     p.plane_count = 2;
     p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
-    p.planes[1] = {(p.width + 1) / 2, (p.height + 1) / 2, 0, 0, 0, static_cast<uint16_t>(ten ? 4 : 2), 1, 1};
+    p.planes[1] = {elements(p.width, 2), elements(p.height, 2), 0, 0, 0, static_cast<uint16_t>(ten ? 4 : 2), 1, 1};
   }
   if (p.plane_count > 4) return false;
   if (p.plane_count) {
@@ -136,12 +159,17 @@ bool layout(Props& p) {
       if (!pl.element_width) pl.element_width = 1;
       if (!pl.element_height) pl.element_height = 1;
       if (!pl.bytes_per_element) pl.bytes_per_element = 1;
-      if (!pl.bytes_per_row) pl.bytes_per_row = align(pl.width * pl.bytes_per_element, 64);
-      if (!pl.size) pl.size = pl.bytes_per_row * pl.height;
-      if (!pl.offset && i) pl.offset = align(at, 64);
-      if (pl.offset + pl.size > at) at = pl.offset + pl.size;
+      if (!row_size(pl.width, pl.element_width, pl.bytes_per_element, &pl.bytes_per_row)) return false;
+      uint64_t minimum, end;
+      if (!multiply_size(pl.bytes_per_row, elements(pl.height, pl.element_height), &minimum)) return false;
+      if (!pl.size) pl.size = minimum;
+      if (pl.size < minimum) return false;
+      if (!pl.offset && i && !align_size(at, 64, &pl.offset)) return false;
+      if (!add_size(pl.offset, pl.size, &end)) return false;
+      at = std::max(at, end);
     }
     if (!p.alloc_size) p.alloc_size = at;
+    if (p.alloc_size < at) return false;
     if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {
@@ -153,12 +181,16 @@ bool layout(Props& p) {
         default: p.bytes_per_element = 4;
       }
     }
-    if (!p.bytes_per_row) p.bytes_per_row = align(p.width * p.bytes_per_element, 64);
-    if (!p.alloc_size) p.alloc_size = p.bytes_per_row * p.height;
+    if (!row_size(p.width, p.element_width, p.bytes_per_element, &p.bytes_per_row)) return false;
+    // Public Darwin controls: nonplanar allocation uses pixel height, whereas a
+    // plane's size above counts complete rows of block elements.
+    uint64_t bytes, end;
+    if (!multiply_size(p.bytes_per_row, p.height, &bytes) || !add_size(p.offset, bytes, &end)) return false;
+    if (!p.alloc_size) p.alloc_size = end;
+    if (p.alloc_size < end) return false;
   }
   if (!p.alloc_size) p.alloc_size = vm::kPage;
-  p.alloc_size = vm::round_up(p.alloc_size);
-  return p.alloc_size <= (1ull << 31);
+  return align_size(p.alloc_size, vm::kPage, &p.alloc_size);
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
@@ -266,7 +298,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   u64(0x28, p.width);
   u64(0x30, p.height);
   u64(0x38, p.bytes_per_row);
-  u64(0x40, 0);  // offset
+  u64(0x40, p.offset);
   u32(0x48, p.pixel_format);
   u32(0x58, p.plane_count);
   u16(0x60, p.bytes_per_element);
@@ -368,6 +400,10 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
     case 13: {  // limits: maximum bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
+      // IOSurfaceClientGetPropertyAlignment reads this u32 mask and adds one
+      // for BytesPerRow and PlaneBytesPerRow; match layout's existing 64B rows.
+      uint32_t row_alignment_mask = 63;
+      memcpy(struct_out.data() + 4, &row_alignment_mask, sizeof row_alignment_mask);
       uint64_t v[3] = {16384ull * 16, 16384, 16384};
       memcpy(struct_out.data() + 8, v, sizeof v);
       uint16_t one = 1;

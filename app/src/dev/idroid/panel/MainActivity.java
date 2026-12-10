@@ -2,13 +2,17 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.graphics.Color;
 import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
+import android.widget.FrameLayout;
 
 /**
  * The iPhone that runs on this device: boots it (Kernel) and shows its screen, on the whole
@@ -20,10 +24,12 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private PanelView panel;
     private HomeReady homeReady;
+    private CameraBridge cameraBridge;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        DisplayLink.diagnostics(getFilesDir());
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             startActivity(new android.content.Intent(this, SetupActivity.class));
             finish();
@@ -41,7 +47,8 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel);
         panel.setLink(link);
         homeReady = new HomeReady(this, panel);
-        setContentView(panel);
+        cameraBridge = new CameraBridge(this);
+        setContentView(withNavigation());
         if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (android.os.Build.VERSION.SDK_INT >= 33) takeBack();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
@@ -53,17 +60,27 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
+    /** A button/right-edge Back still navigates iOS when Android supplies no usable touch. */
     private void backWithoutGesture() {
-        if (!panel.showsIos()) moveTaskToBack(true);
+        if (panel == null || !panel.showsIos()) moveTaskToBack(true);
+        else panel.navigateBack();
+    }
+
+    /** Floating controls leave the full viewport available to iOS. */
+    private View withNavigation() {
+        FrameLayout content = new FrameLayout(this);
+        content.setBackgroundColor(Color.BLACK);
+        content.addView(panel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        new NavigationControls(this, content, panel);
+        return content;
     }
 
     /**
      * Android's back gesture from the left edge is iOS's, as it happens: the system tells how
      * the finger moves from the moment it takes the gesture, and the panel's finger moves with
-     * it (PanelView.backStart). One from the right edge (iOS has none there) and a back with
-     * no gesture (the button, which gets onBackInvoked alone) are backWithoutGesture: nothing,
-     * or with no iOS on the panel, out of the app.
+     * it (PanelView.backStart). A right-edge or button Back instead synthesizes that swipe.
+     * Without an iOS panel, Back leaves the app.
      */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
@@ -73,8 +90,11 @@ public final class MainActivity extends Activity {
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
-                        following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
+                        // Button Back uses EDGE_NONE and NaN coordinates on newer Android.
+                        // Only a real left-edge touch can be followed as an iOS swipe.
+                        following = e.getSwipeEdge() == BackEvent.EDGE_LEFT
+                                && Float.isFinite(e.getTouchX()) && Float.isFinite(e.getTouchY())
+                                && panel.backStart(e.getTouchX(), e.getTouchY());
                     }
 
                     @Override
@@ -136,6 +156,18 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (cameraBridge != null) cameraBridge.start();
+    }
+
+    @Override
+    protected void onPause() {
+        if (cameraBridge != null) cameraBridge.stop();
+        super.onPause();
+    }
+
+    @Override
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
@@ -155,6 +187,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        panel.cancelInput();
         sound.stop();
         link.stop();
         homeReady.stop();

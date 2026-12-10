@@ -28,8 +28,51 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
+        graphicsCapabilities(c, root);
+        try {
+            // An absent offline model inventory makes this firmware repeatedly retry
+            // dictation availability while Safari observes it. Empty means no models.
+            GuestPreferenceDefaults.install(root);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot initialize missing offline dictation inventory", e);
+        }
+        copy(c, "assets/camera/", new File(root, "private/var/idroid"));
+        CameraBridge.prepare(c);
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         if (copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0) installerJob(c, root);
+    }
+
+    // Kernel.boot calls install after stopping the old guest and before launching
+    // any guest process, so MobileGestalt's per-process capability caches are cold.
+    private static void graphicsCapabilities(Context c, File root) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) {
+            Log.w(TAG, "no fwprep in this build: cannot correct graphics capabilities");
+            return;
+        }
+        Process p = null;
+        try {
+            p = new ProcessBuilder(fwprep.getPath(), "graphics-caps", "-root", root.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-graphics-caps.log"))
+                    .start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                p.waitFor();
+                Log.w(TAG, "graphics capability preparation timed out (files/fwprep-graphics-caps.log)");
+            } else if (p.exitValue() != 0) {
+                Log.w(TAG, "graphics capability preparation failed (files/fwprep-graphics-caps.log)");
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "cannot correct guest graphics capabilities", e);
+        } catch (InterruptedException e) {
+            if (p != null) {
+                p.destroyForcibly();
+                try { p.waitFor(); }
+                catch (InterruptedException again) { /* preserve interruption below */ }
+            }
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**

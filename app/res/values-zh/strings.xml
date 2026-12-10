@@ -112,4 +112,9 @@
     <string name="ipa_no_ios">请先在 iDroid 中完成 iOS 的设置。</string>
     <string name="ipa_no_space">存储空间不足：需要 %1$s，可用 %2$s。</string>
     <string name="ipa_read_failed">无法读取 %1$s。</string>
+    <string name="navigation_back">返回</string>
+    <string name="navigation_back_description">返回 iOS 上一页</string>
+    <string name="navigation_home">主屏幕</string>
+    <string name="navigation_home_description">返回 iOS 主屏幕</string>
+    <string name="navigation_move_hint">拖动任意按钮可调整位置</string>
 </resources>
