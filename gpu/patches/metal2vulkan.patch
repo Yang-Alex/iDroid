@@ -969,10 +969,26 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..fdaf6c586bb2c1af1761db431f8fead7
 +#[path = "tests/cache_checkpoint.rs"]
 +mod checkpoint_tests;
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2f749a7a00f21f107a26eea67543da25bf196307 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..3be27d4b213fe503183186b10c5c68ec6c85bb20 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -669,6 +669,7 @@ impl Device {
+@@ -14,6 +14,7 @@ use crate::fault::RecentCommandBuffer;
+ use crate::fill::Filler;
+ use crate::floor;
+ use crate::hazard::{HeapIds, Ids};
++use crate::image_format_cache::ImageFormatCache;
+ use crate::import::Imports;
+ use crate::instance::{Instance, PhysicalDevice};
+ use crate::kernel_map::KernelMap;
+@@ -430,6 +431,7 @@ pub(crate) struct Core {
+     pub(crate) constexprs: Mutex<HashMap<(u32, [u64; 2]), Constexpr>>,
+     /// [`Device::minimum_linear_texture_alignment`]'s answers, one per pixel format asked.
+     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
++    image_format_cache: ImageFormatCache,
+     /// What a texture buffer's offset and width take
+     /// ([`Device::minimum_texture_buffer_alignment`]).
+     pub(crate) texels: crate::texture::TexelLimits,
+@@ -669,6 +671,7 @@ impl Device {
              mut subgroup_uniform_control_flow,
              mut quad_control,
              mut interlock,
@@ -980,7 +996,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2f749a7a00f21f107a26eea67543da25
              mut barycentric,
              mut robustness2,
              mut portability,
-@@ -719,6 +720,9 @@ impl Device {
+@@ -719,6 +722,9 @@ impl Device {
          if enabled(ash::khr::shader_quad_control::NAME) {
              features = features.push_next(&mut quad_control);
          }
@@ -990,6 +1006,44 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2f749a7a00f21f107a26eea67543da25
          if enabled(ash::ext::fragment_shader_interlock::NAME) {
              features = features.push_next(&mut interlock);
          }
+@@ -1042,6 +1048,7 @@ impl Device {
+             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
+             constexprs: Mutex::new(HashMap::new()),
+             linear_alignments: Mutex::new(HashMap::new()),
++            image_format_cache: ImageFormatCache::default(),
+             texels,
+             copied_overs: AtomicUsize::new(0),
+             limits,
+@@ -1975,15 +1982,20 @@ impl Core {
+         {
+             return None;
+         }
+-        let mut properties = vk::ImageFormatProperties2::default();
+-        // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+-        unsafe {
+-            self.instance
+-                .vk()
+-                .get_physical_device_image_format_properties2(self.physical, info, &mut properties)
+-        }
+-        .ok()
+-        .map(|()| properties.image_format_properties)
++        self.image_format_cache.query(info, || {
++            let mut properties = vk::ImageFormatProperties2::default();
++            // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
++            unsafe {
++                self.instance
++                    .vk()
++                    .get_physical_device_image_format_properties2(
++                        self.physical,
++                        info,
++                        &mut properties,
++                    )
++            }
++            .map(|()| properties.image_format_properties)
++        })
+     }
+ 
+     /// The device's features for `format`: its linear tiling's, then its optimal tiling's.
 diff --git a/crates/metal2vulkan-runtime/src/driver_guard.rs b/crates/metal2vulkan-runtime/src/driver_guard.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..a16148bc24947e20f7b54375596e922f30ff41d7
@@ -1419,8 +1473,216 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..1c1cd5016f7d77458ce98993df34611e
      [
          (
              "maxPerStageDescriptorUpdateAfterBindSampledImages",
+diff --git a/crates/metal2vulkan-runtime/src/image_format_cache.rs b/crates/metal2vulkan-runtime/src/image_format_cache.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a0f9757951d5425a6fcb386fe7d8328df8613fa
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/image_format_cache.rs
+@@ -0,0 +1,202 @@
++//! Bounded, per-device memoization of immutable Vulkan image-format queries.
++
++use ash::vk;
++use std::collections::HashMap;
++use std::sync::{Mutex, PoisonError};
++
++const CAPACITY: usize = 4096;
++const MAX_VIEW_FORMATS: usize = 64;
++
++#[derive(PartialEq, Eq, Hash)]
++struct Key {
++    format: vk::Format,
++    ty: vk::ImageType,
++    tiling: vk::ImageTiling,
++    usage: vk::ImageUsageFlags,
++    flags: vk::ImageCreateFlags,
++    view_formats: Vec<vk::Format>,
++}
++
++impl Key {
++    fn of(info: &vk::PhysicalDeviceImageFormatInfo2<'_>) -> Option<Self> {
++        let mut view_formats = Vec::new();
++        let mut next = info.p_next.cast::<vk::BaseInStructure<'_>>();
++        while !next.is_null() {
++            // SAFETY: the runtime supplies a valid input chain to Vulkan.
++            let header = unsafe { &*next };
++            if header.s_type != vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO {
++                return None;
++            }
++            // SAFETY: s_type identifies this input structure.
++            let list = unsafe { &*next.cast::<vk::ImageFormatListCreateInfo<'_>>() };
++            if list.view_format_count as usize > MAX_VIEW_FORMATS - view_formats.len() {
++                return None;
++            }
++            if list.view_format_count != 0 {
++                if list.p_view_formats.is_null() {
++                    return None;
++                }
++                for index in 0..list.view_format_count as usize {
++                    // SAFETY: this is the caller's bounded host-side input array,
++                    // not GPU-written memory, valid for view_format_count entries.
++                    view_formats.push(unsafe { *list.p_view_formats.add(index) });
++                }
++            }
++            next = header.p_next;
++        }
++        Some(Self {
++            format: info.format,
++            ty: info.ty,
++            tiling: info.tiling,
++            usage: info.usage,
++            flags: info.flags,
++            view_formats,
++        })
++    }
++}
++
++#[derive(Default)]
++pub(crate) struct ImageFormatCache {
++    entries: Mutex<HashMap<Key, Option<vk::ImageFormatProperties>>>,
++}
++
++impl ImageFormatCache {
++    /// Unknown extension inputs and large view-format lists bypass the cache; Vulkan
++    /// still receives the original query. Unsupported formats are cached as well.
++    pub(crate) fn query(
++        &self,
++        info: &vk::PhysicalDeviceImageFormatInfo2<'_>,
++        query: impl FnOnce() -> Result<vk::ImageFormatProperties, vk::Result>,
++    ) -> Option<vk::ImageFormatProperties> {
++        let Some(key) = Key::of(info) else {
++            return query().ok();
++        };
++        {
++            let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
++            if let Some(&value) = entries.get(&key) {
++                return value;
++            }
++        }
++        // A driver query never runs under the cache lock. Concurrent misses may
++        // query twice, with the same answer from this immutable physical device.
++        let value = match query() {
++            Ok(value) => Some(value),
++            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => None,
++            // Resource exhaustion and other transient errors are not immutable
++            // format capabilities. Let the next query reach the driver again.
++            Err(_) => return None,
++        };
++        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
++        if entries.len() == CAPACITY && !entries.contains_key(&key) {
++            entries.clear();
++        }
++        entries.insert(key, value);
++        value
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn remembers_supported_and_unsupported_queries() {
++        let cache = ImageFormatCache::default();
++        let info = vk::PhysicalDeviceImageFormatInfo2::default().format(vk::Format::R8_UNORM);
++        let answer = vk::ImageFormatProperties {
++            max_mip_levels: 9,
++            ..Default::default()
++        };
++        assert_eq!(cache.query(&info, || Ok(answer)).unwrap().max_mip_levels, 9);
++        assert_eq!(
++            cache
++                .query(&info, || panic!("cache miss"))
++                .unwrap()
++                .max_mip_levels,
++            9
++        );
++        let unsupported = info.usage(vk::ImageUsageFlags::STORAGE);
++        assert!(cache
++            .query(&unsupported, || Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))
++            .is_none());
++        assert!(cache
++            .query(&unsupported, || panic!("negative cache miss"))
++            .is_none());
++    }
++
++    #[test]
++    fn transient_driver_failures_are_retried() {
++        let cache = ImageFormatCache::default();
++        let info = vk::PhysicalDeviceImageFormatInfo2::default();
++        assert!(cache
++            .query(&info, || Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
++            .is_none());
++        assert!(cache
++            .query(&info, || Ok(vk::ImageFormatProperties::default()))
++            .is_some());
++    }
++
++    #[test]
++    fn includes_every_input_and_view_format_in_the_key() {
++        let base = vk::PhysicalDeviceImageFormatInfo2::default();
++        let key = Key::of(&base).unwrap();
++        for other in [
++            base.format(vk::Format::R8_UNORM),
++            base.ty(vk::ImageType::TYPE_3D),
++            base.tiling(vk::ImageTiling::LINEAR),
++            base.usage(vk::ImageUsageFlags::INPUT_ATTACHMENT),
++            base.flags(vk::ImageCreateFlags::MUTABLE_FORMAT),
++        ] {
++            assert!(Key::of(&other).unwrap() != key);
++        }
++        let formats = [vk::Format::R8_UNORM];
++        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
++        let with_list = base.push_next(&mut list);
++        assert!(Key::of(&with_list).unwrap() != key);
++        assert!(Key::of(&with_list).unwrap().view_formats == formats);
++    }
++
++    #[test]
++    fn unknown_extensions_and_large_lists_bypass_without_changing_answers() {
++        let cache = ImageFormatCache::default();
++        let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default();
++        let info = vk::PhysicalDeviceImageFormatInfo2::default().push_next(&mut external);
++        assert!(Key::of(&info).is_none());
++        let formats = [vk::Format::R8_UNORM; MAX_VIEW_FORMATS + 1];
++        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
++        let large = vk::PhysicalDeviceImageFormatInfo2::default().push_next(&mut list);
++        assert!(Key::of(&large).is_none());
++        for query in [&info, &large] {
++            assert_eq!(
++                cache
++                    .query(query, || Ok(vk::ImageFormatProperties {
++                        max_array_layers: 7,
++                        ..Default::default()
++                    }))
++                    .unwrap()
++                    .max_array_layers,
++                7
++            );
++        }
++        assert!(cache.entries.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn capacity_does_not_grow_and_devices_do_not_share_answers() {
++        let cache = ImageFormatCache::default();
++        for flags in 0..=CAPACITY {
++            let info = vk::PhysicalDeviceImageFormatInfo2::default()
++                .flags(vk::ImageCreateFlags::from_raw(flags as u32));
++            cache.query(&info, || Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
++            assert!(cache.entries.lock().unwrap().len() <= CAPACITY);
++        }
++        let other = ImageFormatCache::default();
++        let info = vk::PhysicalDeviceImageFormatInfo2::default();
++        assert!(cache
++            .query(&info, || Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))
++            .is_none());
++        assert!(other
++            .query(&info, || Ok(vk::ImageFormatProperties::default()))
++            .is_some());
++    }
++}
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..7f10e73f7404be6b3fd7d18db1d121bdaefd5da5 100644
+index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..adc501fcdab80ca849464d65976119c8fb0230d6 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -27,6 +27,7 @@ mod d3d11;
@@ -1431,7 +1693,15 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..7f10e73f7404be6b3fd7d18db1d121bd
  mod encoder;
  mod error;
  mod event;
-@@ -51,6 +52,7 @@ mod over;
+@@ -40,6 +41,7 @@ mod function_table;
+ mod handed;
+ mod hazard;
+ mod host_bytes;
++mod image_format_cache;
+ mod import;
+ mod indirect;
+ mod instance;
+@@ -51,6 +53,7 @@ mod over;
  mod own;
  mod pass;
  mod pipeline;

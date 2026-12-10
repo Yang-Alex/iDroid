@@ -440,7 +440,8 @@ void give_plain_connection(int fd, bool good) {
     g_plain.clear();
     g_plain_pid = pid;
   }
-  g_plain.push_back(fd);
+  if (g_plain.size() < 4) g_plain.push_back(fd);
+  else ::close(fd);
 }
 
 void tell_gone_ports() {
@@ -907,29 +908,10 @@ bool present_surface(uint32_t surface, bool* copied) {
 namespace {
 int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in) {
   if (g_host.empty()) return kIOReturnUnsupported;
-  int fd = -1;
-  {
-    std::lock_guard<std::mutex> hold(g_plain_lock);
-    if (g_plain_pid != getpid()) {
-      for (int old : g_plain) ::close(old);
-      g_plain.clear();
-      g_plain_pid = getpid();
-    }
-    if (!g_plain.empty()) {
-      fd = g_plain.back();
-      g_plain.pop_back();
-    }
-  }
-  if (fd < 0) fd = dial();
+  int fd = take_plain_connection();
   if (fd < 0) return kIOReturnNotReady;
   const int32_t r = plain_call(fd, op, in);
-  if (r == kIOReturnNotReady) {
-    ::close(fd);
-    return r;
-  }
-  std::lock_guard<std::mutex> hold(g_plain_lock);
-  if (g_plain_pid == getpid() && g_plain.size() < 4) g_plain.push_back(fd);
-  else ::close(fd);
+  give_plain_connection(fd, r != kIOReturnNotReady);
   return r;
 }
 

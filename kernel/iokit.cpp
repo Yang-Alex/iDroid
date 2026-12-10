@@ -521,6 +521,19 @@ void load() {
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
+  // The platform exposes one framebuffer plane. Apply the same answer to registries
+  // prepared by older APKs, without rewriting their firmware or user data.
+  for (auto& node : g_nodes) {
+    if (node.cls != "IOMobileFramebufferShim") continue;
+    Value single_plane;
+    single_plane.t = Value::kBool;
+    auto& props = node.props.dict;
+    auto it = std::find_if(props.begin(), props.end(), [](const auto& kv) {
+      return kv.first == "IOMFBRGBMultiPlaneSupportKey";
+    });
+    if (it == props.end()) props.emplace_back("IOMFBRGBMultiPlaneSupportKey", std::move(single_plane));
+    else it->second = std::move(single_plane);
+  }
   add_network_stack();
   add_accelerator();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
@@ -832,8 +845,13 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       return;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4) {
-      ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element", swap_id, surface_id, w, h,
+    if (!w || !h || w > 8192 || h > 8192) {
+      ILOG(kMissing, "framebuffer: swap %u surface %u has invalid dimensions %ux%u", swap_id, surface_id, w, h);
+      iosurface::unhold(surface_id);
+      return;
+    }
+    if (lay.bytes_per_element != 4) {
+      ILOG(kFrames, "framebuffer: swap %u surface %u is host-only: %ux%u with %u bytes per element", swap_id, surface_id, w, h,
            lay.bytes_per_element);
       iosurface::unhold(surface_id);
       panel_readable = false;

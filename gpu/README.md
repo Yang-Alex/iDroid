@@ -58,6 +58,18 @@ The build needs no firmware: the private IOGPU framework the bundle links agains
 
 ### Framebuffer fetch on devices without the feedback-loop extension
 
+The built-in framebuffer advertises `IOMFBRGBMultiPlaneSupportKey=false`, so GPU
+composition can use a single-plane FP16 scanout. The kernel supplies this property
+when reading older registries too; updating the APK requires no firmware rebuild
+or data migration. FP16 scanouts go through the GPU host rather than the four-byte
+CPU panel link. Offscreen targets may still use two-plane XR10 and retain the
+alpha-shadow and ordered-input paths below.
+
+Immutable image-format queries are cached per Vulkan device, including rejected
+formats. The cache has at most 4,096 entries and bypasses unrecognized extension
+inputs. Texture size/alignment replies also use bounded caches in the kernel and
+GPU host. These caches do not remove render-pass synchronization barriers.
+
 `VK_KHR_dynamic_rendering_local_read` does not rename or imply
 `VK_EXT_attachment_feedback_loop_layout`. Where the latter is absent, the runtime reads
 `[[color(n)]]` from ordered snapshots rather than sampling an active attachment. For an
