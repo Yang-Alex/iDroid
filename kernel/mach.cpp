@@ -28,13 +28,9 @@ namespace {
 using namespace idroid::gen;
 
 constexpr uint64_t KERN_SUCCESS = 0;
-constexpr uint64_t KERN_INVALID_ADDRESS = 1;
-constexpr uint64_t KERN_NO_SPACE = 3;
 constexpr uint64_t KERN_INVALID_ARGUMENT = 4;
 constexpr uint64_t KERN_FAILURE = 5;
 constexpr uint64_t KERN_NOT_SUPPORTED = 46;
-constexpr uint64_t MACH_SEND_INVALID_DEST = 0x10000003;
-constexpr uint64_t MACH_RCV_TIMED_OUT = 0x10004003;
 
 }  // namespace
 }  // namespace idroid::trap

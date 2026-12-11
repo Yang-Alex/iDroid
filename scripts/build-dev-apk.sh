@@ -15,7 +15,6 @@ if [[ -f $HOME/.config/idroid/env.sh ]]; then . "$HOME/.config/idroid/env.sh"; f
 SIGNING_DIR="$HOME/.config/idroid/signing"
 export IDROID_PACKAGE=${IDROID_PACKAGE:-dev.idroid.panel.local}
 export IDROID_APP_LABEL=${IDROID_APP_LABEL:-iDroid Dev}
-export IDROID_VERSION_NAME=${IDROID_VERSION_NAME:-0.1-dev}
 export IDROID_KEYSTORE=${IDROID_KEYSTORE:-$SIGNING_DIR/idroid-dev.p12}
 export IDROID_KEYSTORE_PASSWORD_FILE=${IDROID_KEYSTORE_PASSWORD_FILE:-$SIGNING_DIR/password}
 export IDROID_KEY_ALIAS=${IDROID_KEY_ALIAS:-idroid-dev}

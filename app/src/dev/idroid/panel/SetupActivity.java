@@ -96,6 +96,7 @@ public final class SetupActivity extends Activity {
         if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
         else if (DownloadService.running()) step = Step.FIRMWARE;
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
+        UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
     @Override
@@ -173,18 +174,31 @@ public final class SetupActivity extends Activity {
         text(body, getText(R.string.device_body), 16, WHITE);
         boolean ok = true;
 
-        String missing = Setup.missingCpuFeatures();
+        Setup.CpuCheck cpu = Setup.checkCpu();
+        String missing = cpu.missingRequired;
         ok &= missing == null;
-        item(R.string.device_cpu, missing == null ? getString(R.string.device_cpu_ok)
-                : missing.isEmpty() ? getString(R.string.device_cpu_not64)
-                : getString(R.string.device_cpu_bad, missing), missing == null ? GREEN : RED);
+        if (missing != null) {
+            item(R.string.device_cpu, missing.isEmpty() ? getString(R.string.device_cpu_not64)
+                    : getString(R.string.device_cpu_bad, missing), RED);
+        } else if (cpu.emulated != null) {
+            item(R.string.device_cpu, getString(R.string.device_cpu_emulated, cpu.emulated), AMBER);
+        } else {
+            item(R.string.device_cpu, getString(R.string.device_cpu_ok), GREEN);
+        }
 
-        boolean kernel = Setup.kernelOk();
+        boolean kernel = Setup.kernelOk(cpu.pauth);
         ok &= kernel;
         String release = Setup.kernelRelease();
         String shortRelease = release.split("-")[0];
-        item(R.string.device_kernel, getString(kernel ? R.string.device_kernel_ok : R.string.device_kernel_bad, shortRelease),
-                kernel ? GREEN : RED);
+        String kernelText;
+        if (kernel)
+            kernelText = getString(R.string.device_kernel_ok, shortRelease);
+        else if (Boolean.TRUE.equals(cpu.pauth))
+            kernelText = getString(R.string.device_kernel_bad_pac);
+        else
+            kernelText = getString(R.string.device_kernel_bad, shortRelease,
+                    "5." + Setup.kernelMinor(cpu.pauth));
+        item(R.string.device_kernel, kernelText, kernel ? GREEN : RED);
 
         long mem = Setup.totalMemory(this);
         double gib = mem / (double) (1L << 30);
@@ -195,13 +209,15 @@ public final class SetupActivity extends Activity {
         item(R.string.device_memory, getString(memOk ? R.string.device_memory_ok : R.string.device_memory_low, memText),
                 memOk ? GREEN : AMBER);
 
-        boolean storage = Setup.storageOk(this);
-        ok &= storage;
+        // Enough for a download, or only for an IPSW already on the phone (amber), or neither.
+        boolean storage = Setup.storageOk(this), storageLocal = Setup.storageOkLocal(this);
+        ok &= storageLocal;
         String free = Setup.bytes(Setup.freeStorage(this));
         item(R.string.device_storage, Kernel.hasFirmware(this) ? getString(R.string.device_storage_installed, free)
                 : storage ? getString(R.string.device_storage_ok, free)
-                : getString(R.string.device_storage_low, free, Setup.bytes(Setup.STORAGE_NEEDED)),
-                storage ? GREEN : RED);
+                : storageLocal ? getString(R.string.device_storage_local, free, Setup.bytes(Setup.storageNeeded(this)))
+                : getString(R.string.device_storage_low, free, Setup.bytes(Setup.STORAGE_NEEDED_LOCAL)),
+                storage ? GREEN : storageLocal ? AMBER : RED);
 
         if (!ok) {
             boolean onlySpace = missing == null && kernel;
@@ -308,7 +324,8 @@ public final class SetupActivity extends Activity {
         FirmwareDownload.Status s = FirmwareDownload.status;
         return Kernel.hasFirmware(this) + "/" + FirmwareDownload.downloaded(this) + "/" + DownloadService.running()
                 + "/" + (s.phase == FirmwareDownload.Phase.FAILED) + "/" + DownloadService.installing()
-                + "/" + FirmwareInstall.status.phase;
+                + "/" + FirmwareInstall.status.phase + "/" + DownloadService.localRunning()
+                + "/" + (FirmwareDownload.have(this) == 0);
     }
 
     /** The install's step, in words (the notification shows it too). */
@@ -335,6 +352,28 @@ public final class SetupActivity extends Activity {
         String total = Setup.bytes(FirmwareDownload.TOTAL);
         text(body, getString(R.string.firmware_body, FirmwareDownload.VERSION, FirmwareDownload.BUILD,
                 FirmwareDownload.DEVICE_NAME, total), 16, WHITE);
+        if (DownloadService.localRunning()) {
+            text(body, getString(R.string.local_install), 15, WHITE);
+            progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            progress.setMax(1000);
+            body.addView(progress, wrap(dp(20)));
+            progressText = text(body, "", 15, WHITE);
+            progressDetail = text(body, "", 14, GREY);
+            button(body, getString(R.string.local_cancel), v -> DownloadService.pause(this));
+            updateProgress();
+            return;
+        }
+        if (!DownloadService.running() && !FirmwareDownload.downloaded(this)
+                && FirmwareDownload.have(this) == 0 && Setup.storageOkLocal(this)) {
+            if (FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED && !FirmwareDownload.downloaded(this))
+                text(body, getString(R.string.install_failed, FirmwareInstall.status.error), 15, RED);
+            button(body, getString(R.string.local_open), v -> {
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+                pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(pick, 42);
+            });
+            text(body, getString(R.string.local_hint), 14, GREY);
+        }
         if (FirmwareDownload.downloaded(this)) {
             // Downloaded: made into the root on this device (FirmwareInstall), which takes minutes.
             item(R.string.firmware_title, getString(R.string.firmware_downloaded), GREEN);
@@ -378,7 +417,7 @@ public final class SetupActivity extends Activity {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
         } else if (!Setup.storageOk(this)) {
             text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
-                    Setup.bytes(Setup.STORAGE_NEEDED)), 15, RED);
+                    Setup.bytes(Setup.storageNeeded(this))), 15, RED);
             button(body, getString(R.string.retry), v -> render());
         } else {
             boolean started = FirmwareDownload.have(this) > 0;
@@ -393,16 +432,28 @@ public final class SetupActivity extends Activity {
         }
     }
 
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == 42 && result == RESULT_OK && data != null && data.getData() != null
+                && !DownloadService.running() && !Kernel.hasFirmware(this)
+                && !FirmwareDownload.downloaded(this) && FirmwareDownload.have(this) == 0
+                && Setup.storageOkLocal(this)) {
+            DownloadService.startLocal(this, data.getData());
+            main.postDelayed(this::render, 100);
+        }
+    }
+
     private void updateProgress() {
         if (progress == null) return;
-        if (FirmwareDownload.downloaded(this)) {
+        if (FirmwareDownload.downloaded(this) || DownloadService.localRunning()) {
             FirmwareInstall.Status i = FirmwareInstall.status;
             boolean on = DownloadService.installing();
-            int permille = on ? (int) (i.done * 1000 / FirmwareInstall.TOTAL) : 0;
+            int permille = on ? (int) (i.done * 1000 / FirmwareInstall.total()) : 0;
             progress.setProgress(permille);
             progressText.setText(on ? installStep(this) + " · " + permille / 10 + " %" : "");
             progressDetail.setText(on && i.rate > 0
-                    ? getString(R.string.time_left, Setup.duration(this, (long) ((FirmwareInstall.TOTAL - i.done) / i.rate)))
+                    ? getString(R.string.time_left, Setup.duration(this, (long) ((FirmwareInstall.total() - i.done) / i.rate)))
                     : on ? getString(R.string.install_keep_open) : "");
             progressDetail.setTextColor(GREY);
             return;

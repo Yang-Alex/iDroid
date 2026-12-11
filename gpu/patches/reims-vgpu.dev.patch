@@ -1,0 +1,606 @@
+diff --git a/crates/reims-vgpu-c/src/lib.rs b/crates/reims-vgpu-c/src/lib.rs
+index bfdd0480a9fa48509de238b6cf0cbbaa4d8a410d..70932ce68051fcad0d8158adfe025985e5185f14 100644
+--- a/crates/reims-vgpu-c/src/lib.rs
++++ b/crates/reims-vgpu-c/src/lib.rs
+@@ -47,7 +47,10 @@ pub use status::RvgStatus;
+ /// symbols are prefixed (`_rjem_`), so the host's C code and the drivers keep the system's
+ /// `malloc`, and no block crosses between the two: the host is handed no block.
+ #[cfg(any(
+-    all(any(target_os = "linux", target_os = "android"), target_arch = "x86_64"),
++    all(
++        any(target_os = "linux", target_os = "android"),
++        target_arch = "x86_64"
++    ),
+     all(target_os = "macos", target_arch = "aarch64")
+ ))]
+ #[global_allocator]
+diff --git a/crates/reims-vgpu-vulkan/src/os/files.rs b/crates/reims-vgpu-vulkan/src/os/files.rs
+index f3f802315ac6e25858c9d5d211b670d977271206..5f79e7ecd255bf67221479506007fd224d3ed022 100644
+--- a/crates/reims-vgpu-vulkan/src/os/files.rs
++++ b/crates/reims-vgpu-vulkan/src/os/files.rs
+@@ -89,7 +89,10 @@ impl PartialEq for Through {
+ 
+ impl Through {
+     /// A number for a mapping of a new dma-buf, unique in the process.
+-    #[cfg_attr(not(any(test, any(target_os = "linux", target_os = "android"))), allow(dead_code))]
++    #[cfg_attr(
++        not(any(test, any(target_os = "linux", target_os = "android"))),
++        allow(dead_code)
++    )]
+     pub(crate) fn new_buf() -> u64 {
+         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+@@ -151,7 +154,10 @@ fn joined(a_first: u64, a: &Run, b_first: u64, b: &Run) -> bool {
+ 
+ impl Table {
+     /// The kernel's mappings the runs take (module docs).
+-    #[cfg_attr(not(any(test, any(target_os = "linux", target_os = "android"))), allow(dead_code))]
++    #[cfg_attr(
++        not(any(test, any(target_os = "linux", target_os = "android"))),
++        allow(dead_code)
++    )]
+     fn mappings(&self) -> usize {
+         self.runs.len() - self.joins
+     }
+@@ -516,7 +522,10 @@ pub(crate) fn pieces(first: u64, length: u64) -> Option<Vec<Piece>> {
+ /// made of each: a caller that joins its own (`super::linux`'s `dma_buf`) takes a clone of a file
+ /// only where it starts a run of its own. False where a byte has no file behind it, after the
+ /// stretches before it.
+-#[cfg_attr(not(any(test, any(target_os = "linux", target_os = "android"))), allow(dead_code))]
++#[cfg_attr(
++    not(any(test, any(target_os = "linux", target_os = "android"))),
++    allow(dead_code)
++)]
+ pub(crate) fn each_stretch(
+     first: u64,
+     length: u64,
+@@ -694,7 +703,10 @@ impl Registration {
+     /// Registers `length` bytes from `first` as showing `backing`: counted again where the same
+     /// bytes are registered over the same file and offset. A graphics device's region on Linux
+     /// (`super::linux`'s `RegionMemory`), and the tests'.
+-    #[cfg_attr(not(any(test, any(target_os = "linux", target_os = "android"))), allow(dead_code))]
++    #[cfg_attr(
++        not(any(test, any(target_os = "linux", target_os = "android"))),
++        allow(dead_code)
++    )]
+     pub(crate) fn new(first: u64, length: u64, backing: Backing) -> Registration {
+         Registration::made(first, length, backing, false)
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 9b2b433e6aac1b53166dab07a20a325020c3df16..798da2618dbbb8a6a43bf5d7af3126a0c7d4ca27 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -187,8 +187,8 @@
+ //! texture over a buffer of (below). A Private buffer of bytes, which a copy on the GPU
+ //! fills, is unbuilt ([`Unbuilt::Buffer`]), and so is a texture over a surface's plane of a format
+ //! that reads beside the plane ([`Unbuilt::IosurfaceTexture`]), but for a texture over plane 0 of
+-//! a two-plane surface of three of the four YCbCr formats rt holds as their planes, which rt makes
+-//! over both planes ([`ycbcr_conversion`], which says why the fourth, `YCBCR10_420_2P`, stays
++//! a two-plane surface of the 8-bit YCbCr formats rt holds as their planes, which rt makes
++//! over both planes ([`ycbcr_conversion`], which says why `YCBCR10_420_2P` stays
+ //! unbuilt).
+ //!
+ //! **Tiled textures** (`newTiledTextureWithDescriptor:offset:bytesPerRow:`): of a 2D texture of
+@@ -222,7 +222,7 @@
+ //! ([`DEFERRED_REFUSED_CODE`]).
+ 
+ use std::cell::Cell;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
+ use std::ops::Range;
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+@@ -3180,7 +3180,8 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+     /// two-plane YCbCr format the Vulkan platform's runtime reads, a two-plane XR10 one:
+     /// `crate::gpu::device::plane_facts_taken`) is unbuilt: nil ([`Unbuilt::IosurfaceTexture`]),
+     /// as rt's texture over a buffer reads one plane; but over plane 0, a format rt holds as its
+-    /// planes, `RGB8_420_2P` (540), `RGB8_444_2P` (542) or `YCBCR8_444_2P` (503), is rt's texture
++    /// planes, `YCBCR8_420_2P` (500), `RGB8_420_2P` (540), `RGB8_444_2P` (542) or
++    /// `YCBCR8_444_2P` (503), is rt's texture
+     /// over both planes, plane 1 where the facts place it, read by the surface's range and matrix
+     /// ([`ycbcr_conversion`], which says where it stays unbuilt, and why `YCBCR10_420_2P` (505)
+     /// does), and so is `RGB10A8_2P_XR10` (550), its colour words over plane 0 and its alpha
+@@ -3218,14 +3219,30 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+                     let conversion = (pf.filter(|_| plane.plane == 0))
+                         .and_then(|pf| ycbcr_conversion(pf, &facts));
+                     let Some(conversion) = conversion else {
+-                        refuse_create(Unbuilt::IosurfaceTexture, sel);
++                        // Keep the creator's gap relay, and describe only structure on
++                        // the process's first refusal, as refuse_create does without detail.
++                        crate::core::platform::device::note_relayed_gap();
++                        super::unbuilt::refuse_with(
++                            Unbuilt::IosurfaceTexture,
++                            sel,
++                            &format_args!(
++                                "descriptor {:?}; plane {:?}; buffer length {}",
++                                descriptor.desc(),
++                                plane,
++                                self.length(),
++                            ),
++                        );
+                         return Ok(None);
+                     };
+                     let planes = [
+                         (plane.offset, plane.bytes_per_row),
+                         (facts.chroma_offset, facts.chroma_bytes_per_row),
+                     ];
+-                    return Ok(self.ycbcr_texture(sel, descriptor, planes, conversion));
++                    let texture = self.ycbcr_texture(sel, descriptor, planes, conversion);
++                    if texture.is_some() && raw == Some(550) {
++                        note_xr10_surface_shape(&descriptor.desc(), plane, self.length());
++                    }
++                    return Ok(texture);
+                 }
+             }
+             Ok(self.texture(sel, descriptor, plane.offset, plane.bytes_per_row))
+@@ -3235,13 +3252,50 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+     }
+ }
+ 
++/// Structural diagnostics for successful XR10 surfaces: distinct layout/usage shapes,
++/// capped at 32 per host process. Only descriptor/layout structure, never image contents.
++fn note_xr10_surface_shape(desc: &TextureDesc, plane: SurfacePlane, length: u64) {
++    let Some(facts) = plane.facts else { return };
++    let key = [
++        desc.width,
++        desc.height,
++        desc.depth,
++        desc.texture_type,
++        desc.usage,
++        plane.plane,
++        plane.offset,
++        plane.bytes_per_row,
++        u64::from(facts.pixel_format),
++        facts.plane_count,
++        facts.width,
++        facts.height,
++        facts.chroma_offset,
++        facts.chroma_bytes_per_row,
++        length,
++    ];
++    static SAID: Mutex<BTreeSet<[u64; 15]>> = Mutex::new(BTreeSet::new());
++    let first = {
++        let mut said = SAID.lock();
++        said.len() < 32 && said.insert(key)
++    };
++    if first {
++        // Same single stderr write as rt_platform::diag: independent of the
++        // optional log hook and REIMS_VGPU_LOG, with no panic on a closed sink.
++        let _ = std::io::Write::write_all(
++            &mut std::io::stderr(),
++            format!("reims-vgpu: rt-diag PF550 IOSurface success: descriptor {desc:?}; plane {plane:?}; buffer length {length}\n").as_bytes(),
++        );
++    }
++}
++
+ /// The range and matrix of rt's texture of `pf` over plane 0 of a two-plane surface of `facts`
+-/// (rt's `Buffer::new_ycbcr_texture`), for three of the four formats rt holds as their planes
++/// (rt's `Buffer::new_ycbcr_texture`), for the 8-bit formats rt holds as their planes
+ /// (`metal2vulkan::metal::format::plane_formats`): `RGB8_420_2P` (540) and `RGB8_444_2P` (542),
+-/// whose texels are their codes, and `YCBCR8_444_2P` (503), whose texels are its codes converted
++/// whose texels are their codes, and `YCBCR8_420_2P` (500) and `YCBCR8_444_2P` (503), whose
++/// texels are their codes converted
+ /// by the range and matrix; and for `RGB10A8_2P_XR10` (550), whose texture reads neither. `None`
+-/// for any other format, and for 503 over a surface whose OSType names no range here or whose
+-/// matrix has no value here, which stays unbuilt.
++/// for any other format, and for a converted format over a surface whose OSType names no range
++/// here or whose matrix has no value here, which stays unbuilt.
+ ///
+ /// `RGB10A8_2P_XR10` (550), a format with a second plane of its own
+ /// (`metal2vulkan::metal::format::second_plane`), is rt's texture over both planes over a surface
+@@ -3279,6 +3333,10 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+ /// 27.0.1, 3 runs, reads one over a `'444f'` surface with no matrix as rt's BT.601 conversion of
+ /// full range, bit for bit). rt has no value of `SMPTE_240M_1995`, `DCI_P3`, `P3_D65` or any
+ /// other.
++/// `YCBCR8_420_2P` without a matrix also reads as BT.601: independent Metal captures over real
++/// `420f` and `420v` surfaces on an Apple M3 under macOS 27.3 gave byte-identical reads and samples
++/// to explicit BT.601, beside captures of BT.709 and BT.2020. Its runtime path converts texels
++/// before linear filtering, preserving this converted format's semantics rather than raw codes.
+ ///
+ /// A texture of codes reads neither the range nor the matrix (read from code: metal2vulkan's
+ /// `lower::texture::planes` reads them in its conversions alone, and its texel of codes is red
+@@ -3293,6 +3351,7 @@ fn ycbcr_conversion(
+     // The OSTypes of the format's video and full range, whether its texels are its codes, and
+     // whether Metal's answer over a surface with no matrix is on file.
+     let (video, full, codes, unmatrixed) = match pf {
++        P::YCBCR84202P => (*b"420v", *b"420f", false, true),
+         P::RGB84202P => (*b"420v", *b"420f", true, false),
+         P::RGB84442P => (*b"444v", *b"444f", true, false),
+         P::YCBCR84442P => (*b"444v", *b"444f", false, true),
+@@ -3338,6 +3397,74 @@ mod tests {
+ 
+     use super::*;
+     use crate::core::platform::Platform as _;
++
++    /// A converted 8-bit420 texture uses its real surface range/matrix. Unknown
++    /// OSTypes and unsupported matrices remain refused; raw-code formats retain
++    /// their distinct semantics, and the unbuilt 10-bit conversion stays refused.
++    #[test]
++    fn converted_420_surface_range_and_matrix_are_not_raw_codes() {
++        use metal2vulkan::metal::PixelFormat as P;
++        let facts = SurfaceFacts {
++            pixel_format: u32::from_be_bytes(*b"420f"),
++            plane_count: 2,
++            width: 360,
++            height: 480,
++            chroma_offset: 245760,
++            chroma_bytes_per_row: 512,
++            ycbcr_matrix: None,
++        };
++        for (ostype, range) in [
++            (b"420f", rt::YCbCrRange::Full),
++            (b"420v", rt::YCbCrRange::Video),
++        ] {
++            for (matrix, expected) in [
++                (None, rt::YCbCrMatrix::Bt601),
++                (Some(SurfaceMatrix::Itu601), rt::YCbCrMatrix::Bt601),
++                (Some(SurfaceMatrix::Itu709), rt::YCbCrMatrix::Bt709),
++                (Some(SurfaceMatrix::Itu2020), rt::YCbCrMatrix::Bt2020),
++            ] {
++                let actual = SurfaceFacts {
++                    pixel_format: u32::from_be_bytes(*ostype),
++                    ycbcr_matrix: matrix,
++                    ..facts
++                };
++                assert_eq!(
++                    ycbcr_conversion(P::YCBCR84202P, &actual),
++                    Some((range, expected))
++                );
++            }
++        }
++        for ostype in [b"x420", b"444f", b"BGRA", b"b3a8"] {
++            assert_eq!(
++                ycbcr_conversion(
++                    P::YCBCR84202P,
++                    &SurfaceFacts {
++                        pixel_format: u32::from_be_bytes(*ostype),
++                        ..facts
++                    }
++                ),
++                None
++            );
++        }
++        for matrix in [
++            SurfaceMatrix::Smpte240M1995,
++            SurfaceMatrix::DciP3,
++            SurfaceMatrix::P3D65,
++            SurfaceMatrix::Other,
++        ] {
++            let actual = SurfaceFacts {
++                ycbcr_matrix: Some(matrix),
++                ..facts
++            };
++            assert_eq!(ycbcr_conversion(P::YCBCR84202P, &actual), None);
++            // Codes do not use range/matrix; do not transfer this fallback to converted RGB.
++            assert_eq!(
++                ycbcr_conversion(P::RGB84202P, &actual),
++                Some((rt::YCbCrRange::Full, rt::YCbCrMatrix::Bt601))
++            );
++        }
++        assert_eq!(ycbcr_conversion(P::YCBCR104202P, &facts), None);
++    }
+     use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
+     use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+     use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
+@@ -4298,7 +4425,7 @@ mod tests {
+     /// test holds: each reads its plane's texels at the plane's offset and rows, the CPU's writes
+     /// after it was made among them. Of the surface's facts, Metal's answers: a plane past 0 of a
+     /// surface without planes is Metal's refusal, counted, and a plane past the last nil; a
+-    /// two-plane YCbCr format rt does not hold as its planes over plane 0 (`YCBCR8_420_2P`), one
++    /// two-plane YCbCr format over an incompatible surface layout (`YCBCR8_420_2P` over `x420`), one
+     /// it does but whose linear samples differ from Metal's (`YCBCR10_420_2P`, `ycbcr_conversion`)
+     /// over plane 1, over plane 0 of a surface with no matrix and over plane 0 of one of BT.709
+     /// are unbuilt, counted; without facts the texture is the buffer's. The two-plane XR10 format
+@@ -4519,7 +4646,7 @@ mod tests {
+         assert!(over(descriptor(20, 8, 4), lone).is_none());
+         assert_eq!(counted(metal), before.0 + 1);
+         assert!(over(descriptor(20, 8, 4), plane(2, 160, Some(facts))).is_none());
+-        // YCBCR8_420_2P, YCBCR10_420_2P over plane 1 and over plane 0 of a surface with no matrix.
++        // 8-bit YCBCR over incompatible 10-bit x420; 10-bit YCBCR over plane 1 or without a matrix.
+         assert!(over(descriptor(500, 8, 4), plane(0, 32, Some(facts))).is_none());
+         assert!(over(descriptor(505, 4, 2), plane(1, 160, Some(facts))).is_none());
+         assert!(over(descriptor(505, 8, 4), plane(0, 32, Some(facts))).is_none());
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+index 50ee1e64a812894fdd8c619f484e8c773c6dc34e..e176ece619a03d773315b597acdc7d46003d8314 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+@@ -197,8 +197,11 @@ fn helper_run(uuid: [u8; 16]) -> Result<HelperRun, String> {
+     // iDroid: an Android app's package unpacks an executable only where it is named as a
+     // library, so the helper is there under such a name.
+     #[cfg(target_os = "android")]
+-    let program =
+-        if program.is_file() { program } else { exe.with_file_name("libreims_vgpu_compile.so") };
++    let program = if program.is_file() {
++        program
++    } else {
++        exe.with_file_name("libreims_vgpu_compile.so")
++    };
+     if !program.is_file() {
+         return Err(format!("{} is not there", program.display()));
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+index 07d5e269fcd5df583afcec7ef68e9589d9b7559f..807b5853ac39a6e1320a59da63fb0f7547c1010b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -76,9 +76,9 @@ pub enum Unbuilt {
+     Buffer,
+     /// A texture over a plane of an IOSurface (`newTextureWithDescriptor:iosurface:plane:`) of a
+     /// format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two
+-    /// planes or more), which rt makes none of yet, but for three of the four YCbCr formats rt
++    /// planes or more), which rt makes none of yet, but for the 8-bit YCbCr formats rt
+     /// holds as their planes, and `RGB10A8_2P_XR10`, over plane 0 (`super::buffer`'s
+-    /// `ycbcr_conversion`, which says where those stay unbuilt too, and why the fourth YCbCr
++    /// `ycbcr_conversion`, which says where those stay unbuilt too, and why the 10-bit YCbCr
+     /// format, `YCBCR10_420_2P`, and the XR10 format's sRGB twin do). Each answers nil.
+     IosurfaceTexture,
+     /// Shared textures and their handles (`newSharedTextureWithDescriptor:`), which rt has none
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 58afba6ef450f52e6c9093a31989b6d3f9b4f42b..75adfbff6bc98ba4885491d715587942c9386be1 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5858,7 +5858,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                 };
+                 let info = device.pixel_format_info(u64::from(m.desc.pixel_format));
+-                let row_bytes = video::row_bytes(&info, m.desc.width, m.bytes_per_row);
++                let row_bytes = video::row_bytes(
++                    u64::from(m.desc.pixel_format),
++                    &info,
++                    m.desc.width,
++                    m.bytes_per_row,
++                );
+                 // In the per-shape form a texture over a cache is a view of its shape's image
+                 // (`surface_shapes`).
+                 let shaped =
+@@ -5957,6 +5962,49 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         (made, shadow)
+                     }
+                 };
++                // Both XR10 creators matter to compositor diagnostics: 550 is the
++                // colour+alpha format, 554 the single-plane BGR10_XR format. Unlike
++                // the two-plane rt creator's diagnostic this also covers shape views
++                // and nonplanar surfaces. Structure only, at most 32 distinct shapes.
++                if matches!(m.desc.pixel_format, 550 | 554) {
++                    let length = match self.named(m.buffer_obj_id) {
++                        Some(ObjHandle::Buffer(buffer)) => buffer.length(),
++                        _ => 0,
++                    };
++                    let layout = format!(
++                        "format {} type {} {}x{}x{} usage {} levels {} samples {} slices {}; \
++                         original offset {} pitch {}; effective {plane:?}; buffer length {length}; \
++                         creator {form}; made {} shape {}",
++                        m.desc.pixel_format,
++                        m.desc.texture_type,
++                        m.desc.width,
++                        m.desc.height,
++                        m.desc.depth,
++                        m.desc.usage,
++                        m.desc.mipmap_level_count,
++                        m.desc.sample_count,
++                        m.desc.array_length,
++                        m.offset,
++                        m.bytes_per_row,
++                        made.is_some(),
++                        shape.is_some(),
++                    );
++                    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
++                        std::sync::Mutex::new(std::collections::BTreeSet::new());
++                    let first = {
++                        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
++                        said.len() < 32 && said.insert(layout.clone())
++                    };
++                    if first {
++                        // Boot diagnostics must also reach hosts without a log hook
++                        // or REIMS_VGPU_LOG, like rt_platform::diag's stderr lines.
++                        let _ = std::io::Write::write_all(
++                            &mut std::io::stderr(),
++                            format!("reims-vgpu: rt-diag XR10 IOSurface creator: {layout}\n")
++                                .as_bytes(),
++                        );
++                    }
++                }
+                 reims_vgpu_vulkan::rt_platform::diag::surface_texture(
+                     made.as_ref(),
+                     context_of(m.obj_id),
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+index 6d2f2bfba2acb9764ac1efc0ed44374e310f7725..5426176023589aa2d8f41e07459cb7b27b372a5e 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+@@ -663,12 +663,14 @@ const DEPTH_STENCIL_FORMATS: [u64; 7] = [250, 252, 253, 255, 260, 261, 262];
+ /// The bytes of a texel of `pixel_format`, described by `info`, where a texture of it can be a
+ /// view of a shape's image: a colour format of texels, not of blocks ([`BLOCKS`]), that Metal
+ /// makes views in ([`no_view`]), of some bytes. `None` for a compressed, 4:2:2, two-plane YCbCr,
+-/// depth or stencil format, or one the platform describes with no bytes.
++/// depth or stencil format, or one the platform describes with no bytes. XR10's RGB plane uses
++/// its physical four-byte copy word, rather than Metal's two-byte private announcement.
+ pub(crate) fn texel_bytes(pixel_format: u64, info: &PixelFormatInfo) -> Option<u64> {
+     let shaped = info.flags & BLOCKS == 0
+         && !no_view(pixel_format)
+         && !DEPTH_STENCIL_FORMATS.contains(&pixel_format);
+-    (shaped && info.block_bytes != 0).then_some(info.block_bytes)
++    let bytes = super::super::video::plane_copy_bytes(pixel_format, info);
++    (shaped && bytes != 0).then_some(bytes)
+ }
+ 
+ /// What decides a texture's image in the per-shape form (the module doc).
+@@ -2436,6 +2438,45 @@ mod tests {
+         assert_eq!(texel_bytes(80, &info(0, false)), None, "no bytes");
+     }
+ 
++    /// Metal announces two bytes for PF550/551, while each RGB pixel physically
++    /// occupies four. Copy overlap into a PF554 reader must cover the right half
++    /// too; the old key copied only 2340/4 = 585 of these 1170 pixels.
++    #[test]
++    fn xr10_copy_overlap_covers_the_full_physical_rgb_row() {
++        let announced = info(2, false);
++        let bgr = info(4, false);
++        for pf in [550, 551] {
++            let rgb = ShapeKey {
++                width: 1170,
++                height: 2532,
++                bytes_per_row: 4736,
++                texel_bytes: texel_bytes(pf, &announced).unwrap(),
++                ..key(1, 1)
++            };
++            let reader = ShapeKey {
++                texel_bytes: texel_bytes(554, &bgr).unwrap(),
++                ..rgb
++            };
++            assert_eq!(announced.block_bytes, 2, "Metal's answer is preserved");
++            assert_eq!(rgb, reader, "the same physical RGB shape");
++            let (bytes, rows) = rgb.overlap(&reader);
++            assert_eq!((bytes, rows), (4680, 2532));
++            assert_eq!(
++                bytes / reader.texel_bytes,
++                1170,
++                "copy_overlaps destination width"
++            );
++            assert_eq!(reader.overlap(&rgb), (4680, 2532), "both write directions");
++            assert_eq!(rgb.span().end, 2531 * 4736 + 4680);
++            assert_eq!(rgb.bytes(), 1170 * 2532 * 4);
++        }
++        assert_eq!(
++            texel_bytes(550, &info(0, false)),
++            None,
++            "no invented format support"
++        );
++    }
++
+     /// A shape refused in place at its make for a why that may pass is movable, with a texture
+     /// made over it, of its textures' usages together, Unknown taking every one; its move tried
+     /// [`MOVE_TRIES`] times and then refused for good is not, nor is one the platform refused
+diff --git a/crates/reims-vgpu/src/graphics/decode/video.rs b/crates/reims-vgpu/src/graphics/decode/video.rs
+index 86257df54791dd22c110e707dd4f78aa05ce11d4..882a86339ac431825490e4b4ae0f1a6a7fa64aed 100644
+--- a/crates/reims-vgpu/src/graphics/decode/video.rs
++++ b/crates/reims-vgpu/src/graphics/decode/video.rs
+@@ -672,19 +672,37 @@ pub(crate) fn whole_plane(
+ /// RG16Unorm `[4, 514, 4, 4]`, metal2vulkan's table of Metal's answers on the M3 Max).
+ const BLOCKS: u64 = 0x400;
+ 
++/// Bytes of the physical plane's copy unit, rather than Metal's private format
++/// announcement. XR10's two-plane format reports 2 in `MTLPixelFormatInfo`, but
++/// its RGB plane holds one 32-bit BGR10_XR word per pixel (alpha is a separate
++/// plane). The announcement remains unchanged; cache spans and copies need 4.
++pub(crate) fn plane_copy_bytes(pixel_format: u64, info: &PixelFormatInfo) -> u64 {
++    match (pixel_format, info.block_bytes) {
++        (550 | 551, bytes) if bytes != 0 => 4,
++        _ => info.block_bytes,
++    }
++}
++
+ /// The bytes of a row `width` pixels wide of a texture of the format `info` describes: its texels
+ /// across, or its blocks across for a format of blocks ([`BLOCKS`]); `bytes_per_row` where the
+-/// format's size is unknown (no size, or a block of no width), and at most that.
+-pub(crate) fn row_bytes(info: &PixelFormatInfo, width: u32, bytes_per_row: u64) -> u64 {
++/// format's size is unknown (no size, or a block of no width), and at most that. Uses the
++/// physical copy unit of `pixel_format` ([`plane_copy_bytes`]), not its private announcement.
++pub(crate) fn row_bytes(
++    pixel_format: u64,
++    info: &PixelFormatInfo,
++    width: u32,
++    bytes_per_row: u64,
++) -> u64 {
+     let across = match (info.flags & BLOCKS != 0, info.block_width) {
+         (true, 0) => return bytes_per_row,
+         (true, block_width) => u64::from(width).div_ceil(block_width),
+         (false, _) => u64::from(width),
+     };
+-    if info.block_bytes == 0 {
++    let bytes = plane_copy_bytes(pixel_format, info);
++    if bytes == 0 {
+         return bytes_per_row;
+     }
+-    across.saturating_mul(info.block_bytes).min(bytes_per_row)
++    across.saturating_mul(bytes).min(bytes_per_row)
+ }
+ 
+ /// The rows of a texture `height` pixels high of the format `info` describes: its texels down,
+@@ -1784,7 +1802,7 @@ mod tests {
+     /// 8-bit and 10-bit pictures at 1080p and 4K, and at most the pitch.
+     #[test]
+     fn a_plain_formats_row_is_its_texels_across() {
+-        let row = |(flags, words), width, pitch| row_bytes(&info(flags, words), width, pitch);
++        let row = |(flags, words), width, pitch| row_bytes(0, &info(flags, words), width, pitch);
+         assert_eq!(row(R8, 1920, 2048), 1920);
+         assert_eq!(row(RG8, 960, 2048), 1920);
+         assert_eq!(row(R16, 3840, 8192), 7680);
+@@ -1792,6 +1810,25 @@ mod tests {
+         assert_eq!(row(R8, 3840, 2048), 2048);
+     }
+ 
++    #[test]
++    fn xr10_surface_place_uses_the_rgb_copy_unit_not_the_announcement() {
++        let announced = info(0x0783_001f, [2, 516, 8, 8]);
++        for pf in [550, 551] {
++            assert_eq!(row_bytes(pf, &announced, 1170, 4736), 4680);
++            assert_eq!(
++                row_bytes(pf, &announced, 1170, 4096),
++                4096,
++                "bounded by pitch"
++            );
++        }
++        assert_eq!(announced.block_bytes, 2);
++        assert_eq!(
++            row_bytes(554, &info(0x0703_019f, [4, 515, 6, 6]), 1170, 4736),
++            4680
++        );
++        assert_eq!(row_bytes(550, &info(0, [0; 4]), 1170, 4736), 4736);
++    }
++
+     /// The decode caps of HEVC decode name the codec crate's narrowest tile column, and those of
+     /// H.264 decode and of an encode of either nothing.
+     #[test]
+@@ -1826,7 +1863,7 @@ mod tests {
+     /// a block of no width, and a format of no size.
+     #[test]
+     fn a_block_formats_row_is_its_blocks_across() {
+-        let row = |(flags, words), width, pitch| row_bytes(&info(flags, words), width, pitch);
++        let row = |(flags, words), width, pitch| row_bytes(0, &info(flags, words), width, pitch);
+         assert_eq!(row(GBGR422, 511, 2048), 1024);
+         assert_eq!(row(BC1, 6, 2048), 16);
+         assert_eq!(row(BC1, 1024, 2048), 2048);
+diff --git a/docs/accuracy-ledger.md b/docs/accuracy-ledger.md
+index aa809d80fceb32b81db942d58c788202a81bd6f9..a0cc5f7f8ecd9af123547e885b102843fa46d80f 100644
+--- a/docs/accuracy-ledger.md
++++ b/docs/accuracy-ledger.md
+@@ -60,7 +60,7 @@ many times. The pieces, by code:
+ | Code | What is not built |
+ |---|---|
+ | `rt-unbuilt-buffer` | a Private buffer made with contents (`newBufferWithDescriptor:` with bytes): nil |
+-| `rt-unbuilt-iosurface-texture` | a texture over a plane of an IOSurface of a format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two planes or more): nil. Built over plane 0, rt's texture over both planes: `RGB8_420_2P` (540) and `RGB8_444_2P` (542) over a surface of any OSType, and `YCBCR8_444_2P` (503) over a `'444v'` or `'444f'` surface with no YCbCr matrix or BT.601, BT.709 or BT.2020; a linear sample of one filters each plane where Metal filters its converted texels (rt's `PlaneSampleConversion` note); and `RGB10A8_2P_XR10` (550) over a surface of any OSType, its colour words over plane 0 and its alpha bytes over plane 1, each in place where the device's linear image lies there and otherwise copied, counted (`rt-over-copies` and its cause's code), with shader-write usage, Metal's unknown usage among it, refused as rt's gap (`rt-refused-gap`, `TextureOverBuffer`). Still nil: those formats over plane 1, the other two-plane YCbCr formats, 550's sRGB twin (551), which rt makes no texture of, 503 over a surface of another OSType or matrix, and `YCBCR10_420_2P` (505) over any surface, whose linear samples through rt's texture over the decoder's copy of an `'x420'` surface of BT.2020 were up to 0.21, 0.08 and 0.29 (red, green, blue) from Metal's over the real surface on a Radeon 780M, more than that note names, so it is left unbuilt. rt filters each plane, then converts and clamps, where Metal converts and clamps each texel and then filters; on top of that, a bug in metal2vulkan's translator of a sampler's border mode, which metal2vulkan is fixing, adds to the difference. No bound is stated while it is still being recorded (`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`, `ycbcr_conversion`) |
++| `rt-unbuilt-iosurface-texture` | a texture over a plane of an IOSurface of a format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two planes or more): nil. Built over plane 0, rt's texture over both planes: `YCBCR8_420_2P` (500) over a `'420v'` or `'420f'` surface with no YCbCr matrix (BT.601) or explicit BT.601, BT.709 or BT.2020, converting each texel before linear filtering; `RGB8_420_2P` (540) and `RGB8_444_2P` (542) over a surface of any OSType, and `YCBCR8_444_2P` (503) over a `'444v'` or `'444f'` surface with no YCbCr matrix or BT.601, BT.709 or BT.2020; a linear sample of the other converted planar formats filters each plane where Metal filters its converted texels (rt's `PlaneSampleConversion` note); and `RGB10A8_2P_XR10` (550) over a surface of any OSType, its colour words over plane 0 and its alpha bytes over plane 1, each in place where the device's linear image lies there and otherwise copied, counted (`rt-over-copies` and its cause's code), with shader-write usage, Metal's unknown usage among it, refused as rt's gap (`rt-refused-gap`, `TextureOverBuffer`). Still nil: those formats over plane 1, the other two-plane YCbCr formats, 550's sRGB twin (551), which rt makes no texture of, 503 over a surface of another OSType or matrix, and `YCBCR10_420_2P` (505) over any surface, whose linear samples through rt's texture over the decoder's copy of an `'x420'` surface of BT.2020 were up to 0.21, 0.08 and 0.29 (red, green, blue) from Metal's over the real surface on a Radeon 780M, more than that note names, so it is left unbuilt. rt filters each plane, then converts and clamps, where Metal converts and clamps each texel and then filters; on top of that, a bug in metal2vulkan's translator of a sampler's border mode, which metal2vulkan is fixing, adds to the difference. No bound is stated while it is still being recorded (`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`, `ycbcr_conversion`) |
+ | `rt-unbuilt-shared-texture` | the platform's own shared textures and their handles (`newSharedTextureWithDescriptor:`, `newSharedTextureWithHandle:withResourceIndex:`): nil. The guest's shared textures take neither: the device makes one texture, and a view of it in each process that opens it ([design.md](graphics-kext/design.md), "Shared textures across processes") |
+ | `rt-unbuilt-heap` | sparse heaps: nil |
+ | `rt-unbuilt-mesh-pipeline` | mesh render pipeline states: nil and an `NSError` |
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index fa4b61b0c7ebebfb74d5d92cbc58808da060e23e..e9041234d008fe3c13b47d268476ed041dea31a5 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -2493,6 +2493,14 @@ - (BOOL)supportsRasterOrderGroups
+ 	return _caps.spiFeature(kRgfxSpiRasterOrderGroups);
+ }
+ 
++// The IOGPU base answers YES independently of the host's enabled interlock. CoreAnimation
++// also asks this SPI when selecting ordered attachment-copy shaders, so inheriting that
++// answer can select a pipeline the same device's public ROG query correctly refuses.
++- (BOOL)supportsRasterOrderGroupsColorAttachment
++{
++	return [self areRasterOrderGroupsSupported];
++}
++
+ - (BOOL)supportsSIMDReduction
+ {
+ 	return _caps.spiFeature(kRgfxSpiSIMDReduction);
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 26015f6de14b14cc2f4b20a3acc24b1e06625e80..283bc0d31847252237f5dd375d914dd7aab481f9 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -956,7 +956,7 @@ supportsRGBA10A2Gamma base %base-spi
+ supportsRGBTextureBuffers base %base-spi
+ supportsRTZRounding base %base-spi
+ supportsRasterOrderGroups implemented
+-supportsRasterOrderGroupsColorAttachment base %base-spi
++supportsRasterOrderGroupsColorAttachment implemented
+ supportsRasterizationRateMapWithLayerCount: implemented
+ supportsRayTracingAccelerationStructureCPUDeserialization base %base-spi
+ supportsRayTracingBuffersFromTables base %spi-no-ray-tracing

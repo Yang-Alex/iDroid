@@ -19,6 +19,7 @@ add_executable(ikernel
   kernel/commpage.cpp
   kernel/path.cpp
   kernel/signals.cpp
+  kernel/isa_compat.cpp
   kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp
@@ -38,6 +39,7 @@ add_executable(ikernel
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
+  kernel/battery.cpp
   kernel/hostlink.cpp
   kernel/threads.cpp
   kernel/kevent.cpp

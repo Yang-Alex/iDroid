@@ -1,0 +1,2 @@
+# Unified patch context prefixes blank lines and indented source with one space.
+gpu/patches/*.patch whitespace=-blank-at-eol,-space-before-tab

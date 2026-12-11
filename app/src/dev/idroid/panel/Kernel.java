@@ -48,14 +48,21 @@ final class Kernel {
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
-        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer
+        cmd.add("--battery-socket");
+        cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.addAll(GuestNetwork.start(c, home));
-        java.util.List<String> rendering = Gpu.start(c, home);
-        cmd.addAll(rendering);
-        // QuartzCore's CPU renderer cannot pool asynchronous offscreen surfaces
-        // here (push_surface in ogl-context.cpp). Home transitions need the
-        // synchronous path, which still renders their animation.
-        if (rendering.isEmpty()) {
+        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
+        java.util.List<String> gpu = Gpu.start(c, home);  // hardware rendering, where the GPU's host starts
+        cmd.addAll(gpu);
+        if (gpu.isEmpty()) {
+            // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
+            // slist->end ()", push_surface, ogl-context.cpp, under
+            // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
+            // depends on timing: a Pixel 6 whose shared cache traps on few PAC instructions
+            // aborts every time, the same phone kept busy does not. Without Core Animation's
+            // asynchronous layers the path is not taken. Like the GPU's options this is a
+            // --guest-env: one of ikernel's 16, not given to the programs --only leaves out,
+            // and replaced by a later one of the same name in ikernel.args.
             cmd.add("--guest-env");
             cmd.add("CA_DISABLE_ASYNCHRONOUS=1");
         }
@@ -121,10 +128,17 @@ final class Kernel {
      * Every guest process is an ikernel process of this app (others are not visible in
      * /proc); the GPU's host and its helpers go with them.
      */
+    /**
+     * Ends what a boot left: iOS's processes at once, then the GPU's host with SIGTERM, which it
+     * takes as a quiesce, writing its pipeline cache, so the next boot does not compile again what
+     * this one did (seconds of stalls on a driver whose creates are slow). A host that has not
+     * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
+     */
     private static void killAll() {
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int self = android.os.Process.myPid();
+        java.util.List<Integer> hosts = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
             try {
@@ -135,15 +149,44 @@ final class Kernel {
             if (pid == self) continue;
             try {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
-                // An APK update can unlink the executable of an older runtime.
-                // Those processes must not keep serving the panel after an update.
                 if (exe.endsWith(" (deleted)")) exe = exe.substring(0, exe.length() - 10);
-                boolean ours = exe.endsWith("/libikernel.so") || exe.endsWith("/" + GuestNetwork.PROGRAM);
-                for (String program : Gpu.PROGRAMS) ours |= exe.endsWith("/" + program);
-                if (ours) android.os.Process.killProcess(pid);
+                if (exe.endsWith("/libikernel.so") || exe.endsWith("/" + GuestNetwork.PROGRAM)) {
+                    android.os.Process.killProcess(pid);
+                } else if (exe.endsWith("/" + Gpu.HOST)) {
+                    hosts.add(pid);
+                } else {
+                    for (String program : Gpu.PROGRAMS)
+                        if (exe.endsWith("/" + program)) android.os.Process.killProcess(pid);
+                }
             } catch (ErrnoException x) {
                 // not ours, or gone
             }
         }
+        for (int pid : hosts) {
+            try {
+                Os.kill(pid, android.system.OsConstants.SIGTERM);
+            } catch (ErrnoException x) {
+                // gone
+            }
+        }
+        long deadline = android.os.SystemClock.uptimeMillis() + HOST_EXIT_MS;
+        for (int pid : hosts) {
+            while (new File("/proc/" + pid).exists() && android.os.SystemClock.uptimeMillis() < deadline) {
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException x) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (new File("/proc/" + pid).exists()) android.os.Process.killProcess(pid);
+        }
     }
+
+    /**
+     * How long the GPU's host may take to write its caches and end (killAll): past its own quiesce
+     * deadline (2.5 s, gpu-host.cpp's exit_on_sigterm), so that a quiesce that takes its whole
+     * time still reaches the last write.
+     */
+    private static final long HOST_EXIT_MS = 3000;
 }

@@ -81,7 +81,7 @@ int main(void) {
   }
   expect(loop, "loopback is enumerated");
   expect(if_nametoindex("lo0") == 1, "loopback index is stable");
-  if (external) expect(if_nametoindex("en0") == 2, "default-route index is stable");
+  if (external) expect(if_nametoindex("en0") == 4, "default-route index is stable");
   char name[IF_NAMESIZE];
   expect(if_indextoname(1, name) && !strcmp(name, "lo0"), "index-to-name roundtrip");
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -132,7 +132,7 @@ int main(void) {
            "route statistics use the bounded native ABI");
     int any_stat = 0; for (unsigned i = 0; i < 72; ++i) any_stat |= statistics[i];
     expect(!any_stat, "absent Android per-client route counters do not fabricate measurements");
-    uint32_t index = external ? 2 : 1;
+    uint32_t index = external ? 4 : 1;
     unsigned char details[120]; memset(details, 0xA5, sizeof details);
     expect(!policy_action(policy, 9, &index, sizeof index, details, 116) &&
            !strcmp((char*)details, external ? "en0" : "lo0") && details[116] == 0xA5,

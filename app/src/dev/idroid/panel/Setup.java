@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.PowerManager;
 import android.os.StatFs;
 import android.provider.Settings;
+import android.system.ErrnoException;
 import android.system.Os;
 
 import java.io.BufferedReader;
@@ -34,10 +35,14 @@ final class Setup {
      * download, the images it holds and the files unpacked from them, at the most at once.
      */
     static final long STORAGE_NEEDED = 50_000_000_000L;
+    /** From an IPSW already on the phone: the same, less the download, which is read in place. */
+    static final long STORAGE_NEEDED_LOCAL = STORAGE_NEEDED - FirmwareDownload.TOTAL;
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
-    /** The processor's features ikernel needs (README): LSE atomics, RCpc, JSCVT, PAuth. */
-    private static final String[] CPU_FEATURES = {"atomics", "lrcpc", "jscvt", "paca", "pacg"};
+    /** The processor's features ikernel needs (README): LSE atomics. */
+    private static final String[] CPU_REQUIRED = {"atomics"};
+    /** Those it can do without: rewritten in the shared cache, the rest done in software. */
+    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg"};
 
     private Setup() { }
 
@@ -70,11 +75,25 @@ final class Setup {
 
     // ---- the device ----
 
-    /** null where every feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
-    static String missingCpuFeatures() {
+    static final class CpuCheck {
+        /** null where every required feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
+        final String missingRequired;
+        /** The features done without, or null. */
+        final String emulated;
+        /** Pointer authentication: its keys need Linux 5.13. null where it cannot be read. */
+        final Boolean pauth;
+
+        CpuCheck(String missingRequired, String emulated, Boolean pauth) {
+            this.missingRequired = missingRequired;
+            this.emulated = emulated;
+            this.pauth = pauth;
+        }
+    }
+
+    static CpuCheck checkCpu() {
         boolean arm64 = false;
         for (String abi : Build.SUPPORTED_64_BIT_ABIS) arm64 |= abi.equals("arm64-v8a");
-        if (!arm64) return "";
+        if (!arm64) return new CpuCheck("", null, true);
         List<String> have = new ArrayList<>();
         try (BufferedReader r = new BufferedReader(new FileReader("/proc/cpuinfo"))) {
             for (String line; (line = r.readLine()) != null; ) {
@@ -83,10 +102,16 @@ final class Setup {
                 break;
             }
         } catch (IOException e) {
-            return null;  // not to be told: do not stand in the way
+            return new CpuCheck(null, null, null);  // unknown: do not assume PAuth
         }
+        if (have.isEmpty()) return new CpuCheck(null, null, null);
+        return new CpuCheck(missingFeatures(have, CPU_REQUIRED), missingFeatures(have, CPU_EMULATED),
+                have.contains("paca"));
+    }
+
+    private static String missingFeatures(List<String> have, String[] features) {
         StringBuilder missing = new StringBuilder();
-        for (String f : CPU_FEATURES)
+        for (String f : features)
             if (!have.contains(f)) missing.append(missing.length() > 0 ? ", " : "").append(f);
         return missing.length() > 0 ? missing.toString() : null;
     }
@@ -95,12 +120,36 @@ final class Setup {
         return Os.uname().release;
     }
 
-    /** Linux 5.13 or later. */
-    static boolean kernelOk() {
+    /**
+     * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
+     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.10 otherwise: what else
+     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Unknown counts as 5.13:
+     * that is the version the fallback below needs. Not tried below 6.1.
+     */
+    static int kernelMinor(Boolean pauth) {
+        return Boolean.FALSE.equals(pauth) ? 10 : 13;
+    }
+
+    static boolean kernelOk(Boolean pauth) {
+        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelMinor(false));
+        // 5.13+, or a kernel with the prctl backported (Android 5.10 GKI). No key is
+        // selected, so this process's key state does not change.
+        try {
+            Os.prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0, 0, 0, 0);
+            return true;
+        } catch (ErrnoException e) {
+            // Where the features could not be read, a failed probe is not proof of a PAuth
+            // CPU: a non-PAuth 5.13 kernel passes this probe with EINVAL too. Keep the
+            // version fallback there; a known-PAuth CPU with no prctl is a real failure.
+            return pauth == null && kernelVersionOk(kernelMinor(true));
+        }
+    }
+
+    private static boolean kernelVersionOk(int minor) {
         String[] v = kernelRelease().split("[.-]");
         try {
-            int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && minor >= 13);
+            int major = Integer.parseInt(v[0]), vminor = Integer.parseInt(v[1]);
+            return major > 5 || (major == 5 && vminor >= minor);
         } catch (RuntimeException e) {
             return true;
         }
@@ -116,9 +165,27 @@ final class Setup {
         return new StatFs(Kernel.home(c).getPath()).getAvailableBytes();
     }
 
+    /**
+     * Free storage still needed to download and install the firmware: STORAGE_NEEDED less
+     * what is already in files/firmware/, floored at STORAGE_NEEDED_LOCAL for unpacking.
+     */
+    static long storageNeeded(Context c) {
+        long have = Math.max(0L, Math.min(FirmwareDownload.have(c), FirmwareDownload.TOTAL));
+        return STORAGE_NEEDED - have;
+    }
+
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
     static boolean storageOk(Context c) {
-        return Kernel.hasFirmware(c) || freeStorage(c) >= STORAGE_NEEDED
+        return storageOk(c, storageNeeded(c));
+    }
+
+    /** Room to install from an IPSW on the phone (STORAGE_NEEDED_LOCAL). */
+    static boolean storageOkLocal(Context c) {
+        return storageOk(c, STORAGE_NEEDED_LOCAL);
+    }
+
+    private static boolean storageOk(Context c, long needed) {
+        return Kernel.hasFirmware(c) || freeStorage(c) >= needed
                 || new File(Kernel.home(c), "setup-ignore-space").exists();
     }
 

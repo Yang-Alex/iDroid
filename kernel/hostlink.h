@@ -12,7 +12,7 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say).
 // Client to server, 20 bytes each:
-//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up), f32 x,
+//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
 //   when the touch changes that follow happened: u32 'IDTM', u64 nanoseconds of the
 //     host's monotonic clock (CLOCK_MONOTONIC, which Android's input events are stamped
@@ -33,6 +33,15 @@
 // there is sound. The process that opens the device (audiomxd) serves the socket: a client
 // gets the 16 bytes, then the samples as they are played. One that does not keep up loses
 // whole cycles, never part of one.
+//
+// The battery's fuel gauge uses a Unix socket in the Android app's private directory.
+// The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
+// record whenever it changes: u32 'IDBT', then i32 each: percent, BatteryManager status,
+// plugged (BatteryManager.BATTERY_PLUGGED_* bits), present, temperature (0.1 degrees
+// Celsius), millivolts, milliamps (into the battery: negative while it discharges), the
+// charge left in mAh and the charge cycles (-1 each: not known). The first process (launchd)
+// serves it from the start: a process reads whether there is a battery once (MobileGestalt's
+// gas-gauge-battery, from BatteryInstalled), so the first reading must come before them.
 #pragma once
 #include <cstdint>
 
@@ -43,7 +52,8 @@ extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey } kind;
+  enum Kind : uint32_t { kTouch, kKey, kDisconnected } kind;
+  int source;  // panel connection that owns the contact until lift or disconnect
   uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down
   float x, y;     // touch
   uint64_t time_ns;  // touch: when, on the host's monotonic clock (0: now)
@@ -53,6 +63,13 @@ using InputSink = void (*)(const Input&);
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
 void start();
 void set_input_sink(InputSink sink);
+
+// Serves the battery link from the first process, which lives as long as the system: the
+// gauge has its first reading before the processes that read it start. Readings go to
+// kernel/battery.h.
+bool serve_battery(const char* path);
+void battery_before_fork();
+void battery_after_fork(bool child);
 
 // The panel is switched on or off (it starts on).
 void power(bool on);

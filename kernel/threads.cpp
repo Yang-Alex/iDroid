@@ -493,7 +493,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 // bsdthread_terminate(stackaddr, size, kthport, sem)
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (a[0] && a[1]) vm::deallocate(a[0], a[1]);
-  if (a[3]) semaphore_signal(static_cast<uint32_t>(a[3]), false);
+  if (a[3]) threads::semaphore_signal(static_cast<uint32_t>(a[3]), false);
   // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
   // released, as XNU does here.
   if (a[2]) {

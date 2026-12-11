@@ -117,6 +117,9 @@ resume_gpu_fetch() {
         git -C "$dir" fetch --depth 1 "$url" "$rev"
         git -C "$dir" checkout --detach FETCH_HEAD
         git -C "$dir" apply --intent-to-add --whitespace=nowarn "$ROOT/gpu/patches/$name.patch"
+        if [[ -s $ROOT/gpu/patches/$name.dev.patch ]]; then
+            git -C "$dir" apply --intent-to-add --whitespace=nowarn "$ROOT/gpu/patches/$name.dev.patch"
+        fi
     fi
 }
 
@@ -188,10 +191,12 @@ if [[ $BUILD == 1 ]]; then
     scripts/gpu-sources.sh
     scripts/build.sh
     scripts/build-audio.sh
+    scripts/build-dns.sh
+    scripts/build-camera.sh
     scripts/build-installer.sh
     JOBS=${JOBS:-$(sysctl -n hw.ncpu)} scripts/build-gpu.sh lib bundle host
     scripts/build-apk.sh | tee build/apk.log
-    if grep -q '^build-apk.sh: no' build/apk.log; then
+    if grep '^build-apk.sh: no' build/apk.log | grep -qv '^build-apk.sh: no build/gpu/driver:'; then
         echo 'An APK component is missing; see build/apk.log.' >&2; exit 1
     fi
     BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"

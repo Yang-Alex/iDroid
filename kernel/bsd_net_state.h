@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 #include <cstdint>
 #include "trap.h"
 
 namespace idroid::trap {
+inline constexpr uint32_t kInterfaceIndex = 4;
 // The guest's virtual loopback/default-route interfaces and Network.framework's
 // NECP view of those routes. The default route is measured with host sockets;
 // it is not a claim that a public Internet service is reachable.

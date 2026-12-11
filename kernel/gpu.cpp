@@ -19,7 +19,6 @@
 #include <unordered_map>
 #include <mutex>
 #include <new>
-#include <unordered_map>
 
 #include "gpu_link.h"
 #include "iosurface.h"
@@ -271,14 +270,22 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
-
-  thread_local std::vector<uint8_t> scratch;
-  if (scratch.size() < gpulink::kStructMax) scratch.resize(gpulink::kStructMax);
-  iovec in[2] = {{&rp, sizeof rp}, {scratch.data(), gpulink::kStructMax}};
+  const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
+  alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
+  thread_local std::vector<uint8_t> large_buf;
+  uint8_t* recv_buf = small_buf;
+  size_t recv_cap = sizeof small_buf;
+  if (!small_reply) {
+    if (large_buf.size() < sizeof rp + gpulink::kStructMax)
+      large_buf.resize(sizeof rp + gpulink::kStructMax);
+    recv_buf = large_buf.data();
+    recv_cap = large_buf.size();
+  }
+  iovec in = {recv_buf, recv_cap};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
   msghdr reply{};
-  reply.msg_iov = in;
-  reply.msg_iovlen = 2;
+  reply.msg_iov = &in;
+  reply.msg_iovlen = 1;
   reply.msg_control = control;
   reply.msg_controllen = sizeof control;
   do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
@@ -286,17 +293,15 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
 
   int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS)
-      memcpy(&got, CMSG_DATA(cm), sizeof got);
-
-  bool ok = !(reply.msg_flags & MSG_TRUNC) && n >= static_cast<ssize_t>(sizeof rp) &&
-            sizeof rp + rp.struct_out_size == static_cast<size_t>(n) &&
-            rp.scalars_out <= gpulink::kScalars;
+    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
+  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
   if (ok) {
-    if (rp.struct_out_size)
-      bytes.assign(scratch.begin(), scratch.begin() + rp.struct_out_size);
-    else
-      bytes.clear();
+    memcpy(&rp, recv_buf, sizeof rp);
+    ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
+  }
+  if (ok) {
+    if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
+    else bytes.clear();
   }
   if (ok && passed) *passed = got;
   else if (got >= 0) ::close(got);

@@ -817,6 +817,7 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_ADD) {
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
+    if (c.filter == EVFILT_SOCK) k.kev.fflags = c.fflags;
     if (c.filter == EVFILT_MACHPORT) {
       k.kev.fflags = c.fflags;
       k.kev.ext[0] = c.ext[0];
@@ -890,7 +891,13 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       if (!same_fd(k)) { k.active = false; return false; }
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
-      if (k.kev.filter == EVFILT_READ) ioctl(fd, FIONREAD, &avail);
+      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
+        // A listening socket: the data is its queue's length in XNU, which Linux does not
+        // tell. One at least, or it would not be readable.
+        int listening = 0;
+        socklen_t len = sizeof listening;
+        avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+      }
       out->data = avail;
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
       break;
@@ -1396,6 +1403,32 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
 
 namespace {
 }  // namespace
+
+void socket_connecting(int fd) {
+  KevHold h;
+  for (int i = 0; i < g_knote_end; ++i) {
+    Knote& k = g_knotes[i];
+    if (!k.used || k.dying || !k.enabled || !fd_filter(k.kev.filter) || k.kev.ident != uint64_t(fd)) continue;
+    if (k.kev.filter == EVFILT_SOCK) socket_check(i, 0);
+  }
+  if (g_epoll >= 0) epoll_refresh(fd);
+}
+
+void fd_closed(int fd) {
+  if (fd < 0) return;
+  KevHold h;
+  for (int i = 0; i < g_knote_end; ++i) {
+    Knote& k = g_knotes[i];
+    if (!k.used || k.dying || !fd_filter(k.kev.filter) || k.kev.ident != uint64_t(fd)) continue;
+    if (k.busy) {
+      k.enabled = k.active = false;
+      k.dying = true;
+    } else {
+      drop(i);
+    }
+  }
+  if (g_epoll >= 0) epoll_refresh(fd);
+}
 
 void reset_after_fork() {
   new (&g_lock) Lock();

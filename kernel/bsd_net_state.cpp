@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Darwin interface/route metadata over the Android app's default network.
 // Wire sizes are those of the iOS 27.2 SDK: if_msghdr=112, if_msghdr2=160,
 // ifa_msghdr=20, ifreq=32, ifconf=12. sockaddr entries align to 4 bytes.
@@ -136,9 +138,9 @@ Bytes iflist(unsigned family, unsigned selected, bool extended, const Route& r) 
   const uint8_t full4[4] = {255, 255, 255, 255};
   const uint8_t loop6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
   uint8_t full6[16]; memset(full6, 255, sizeof full6);
-  for (unsigned i = 1; i <= 2; ++i) {
+  for (unsigned i : {1u, kInterfaceIndex}) {
     if (selected && selected != i) continue;
-    if (i == 2 && !r.v4 && !r.v6) continue;
+    if (i == kInterfaceIndex && !r.v4 && !r.v6) continue;
     interface(out, i, extended, r);
     if ((!family || family == 2) && (i == 1 || r.v4))
       address(out, i, ip4(i == 1 ? loop4 : r.ip4.data()), ip4(i == 1 ? loopmask : full4));
@@ -149,7 +151,7 @@ Bytes iflist(unsigned family, unsigned selected, bool extended, const Route& r) 
 }
 unsigned interface_index(const char name[16]) {
   if (!strncmp(name, "lo0", 16)) return 1;
-  if (!strncmp(name, "en0", 16)) return 2;
+  if (!strncmp(name, "en0", 16)) return kInterfaceIndex;
   return 0;
 }
 
@@ -290,7 +292,7 @@ template<class T> void tlv(Bytes& result, uint8_t type, const T& value) { tlv(re
 Bytes policy_result(const Client& client, const Route& r) {
   Bytes b;
   uint32_t flags = (r.v4 ? 4 : 0) | (r.v6 ? 8 : 0) | ((r.v4 || r.v6) ? 0x20 : 0);
-  uint32_t pass = 1, index = (r.v4 || r.v6) ? 2 : 0, reason = 0;
+  uint32_t pass = 1, index = (r.v4 || r.v6) ? kInterfaceIndex : 0, reason = 0;
   tlv(b, 1, client.id.data(), 16); tlv(b, 2, pass); tlv(b, 7, flags);
   if (index) {
     tlv(b, 5, index);
@@ -315,7 +317,7 @@ Sys action(const uint64_t* a) {
     if (!idp || idlen != 4 || length < 116) return Sys::fail(d::EINVAL_);
     unsigned index = load<uint32_t>(reinterpret_cast<void*>(idp));
     Route r = route();
-    if ((index != 1 && index != 2) || (index == 2 && !r.v4 && !r.v6)) return Sys::fail(d::ENOENT_);
+    if ((index != 1 && index != kInterfaceIndex) || (index == kInterfaceIndex && !r.v4 && !r.v6)) return Sys::fail(d::ENOENT_);
     if (!writable(buffer, 116)) return Sys::fail(d::EFAULT_);
     // XNU necp_interface_details: IFXNAMSIZ=24, signatures are 21 bytes,
     // trailing scalar fields aligned to uint32. No hardware capabilities invented.
@@ -325,7 +327,7 @@ Sys action(const uint64_t* a) {
     put<uint32_t>(details, 32, index == 1 ? 1 : 0); // Loopback or unknown physical type.
     uint32_t flags = 0x200; // The virtual interfaces advertise IFF_MULTICAST.
     if (index == 1 || r.v4) flags |= 0x80;
-    if (index == 2) flags |= (r.v4 ? 0x1000 : 0) | (r.v6 ? 0x2000 : 0);
+    if (index == kInterfaceIndex) flags |= (r.v4 ? 0x1000 : 0) | (r.v6 ? 0x2000 : 0);
     put<uint32_t>(details, 40, flags);
     put<uint32_t>(details, 44, index == 1 ? 16384 : r.mtu);
     const uint8_t mask[4] = {255, index == 1 ? uint8_t(0) : uint8_t(255),
@@ -468,8 +470,8 @@ bool net_state_call(Ctx&, int n, const uint64_t* a, Sys* out) {
     uint32_t cap = load<uint32_t>(reinterpret_cast<void*>(p));
     uint64_t buffer = load<uint64_t>(reinterpret_cast<void*>(p + 4));
     Route r = route(); Bytes bytes;
-    for (unsigned i = 1; i <= 2; ++i) {
-      if (i == 2 && !r.v4) continue;
+    for (unsigned i : {1u, kInterfaceIndex}) {
+      if (i == kInterfaceIndex && !r.v4) continue;
       size_t at = bytes.size(); bytes.resize(at + 32);
       strcpy(reinterpret_cast<char*>(bytes.data() + at), i == 1 ? "lo0" : "en0");
       const uint8_t loop[4] = {127, 0, 0, 1}; auto sa = ip4(i == 1 ? loop : r.ip4.data());
@@ -490,7 +492,7 @@ bool net_state_call(Ctx&, int n, const uint64_t* a, Sys* out) {
       if (!writable(p, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
       unsigned index = interface_index(reinterpret_cast<char*>(p));
       Route r = route();
-      if (!index || (index == 2 && !r.v4 && !r.v6)) { *out = Sys::fail(d::ENXIO_); return true; }
+      if (!index || (index == kInterfaceIndex && !r.v4 && !r.v6)) { *out = Sys::fail(d::ENXIO_); return true; }
       if (request == 0xc0206911u) {
         uint16_t flags = index == 1 ? kLoopFlags : kNetFlags;
         memcpy(reinterpret_cast<void*>(p + 16), &flags, 2);
@@ -498,7 +500,7 @@ bool net_state_call(Ctx&, int n, const uint64_t* a, Sys* out) {
         uint32_t mtu = index == 1 ? 16384 : r.mtu;
         memcpy(reinterpret_cast<void*>(p + 16), &mtu, 4);
       } else if (request == 0xc0206921u || request == 0xc0206925u) {
-        if (index == 2 && !r.v4) { *out = Sys::fail(d::err(EADDRNOTAVAIL)); return true; }
+        if (index == kInterfaceIndex && !r.v4) { *out = Sys::fail(d::err(EADDRNOTAVAIL)); return true; }
         const uint8_t loop[4] = {127, 0, 0, 1}, loopmask[4] = {255, 0, 0, 0}, full[4] = {255, 255, 255, 255};
         auto bytes = ip4(request == 0xc0206925u ? (index == 1 ? loopmask : full) : (index == 1 ? loop : r.ip4.data()));
         memcpy(reinterpret_cast<void*>(p + 16), bytes.data(), bytes.size());

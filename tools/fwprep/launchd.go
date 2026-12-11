@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v3\n"
+const launchdPruneVersion = "p1-2-v5\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -44,8 +44,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.magicswitchd.companion",
 	"com.apple.companioninferenceserviced",
 	"com.apple.replicatord",
-	"com.apple.nanoregistryd",
-	"com.apple.nanoregistrylaunchd",
 	"com.apple.nanotimekitcompaniond",
 	"com.apple.watchpresenced",
 	"com.apple.visioncompaniond",
@@ -110,7 +108,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ap.adprivacyd",
 
 	// Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-	"com.apple.dasd",
 	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
@@ -134,7 +131,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ThreadCommissionerService",
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
-	"com.apple.assistantd",
 	"com.apple.sirittsd",
 	"com.apple.corespeechd",
 	"com.apple.generativeexperiencesd",
@@ -255,8 +251,22 @@ var launchdDisabledLabels = []string{
 //   com.apple.coremedia.videocodecd.decompressionsession.xpc) and launchd restarts it every
 //   10 s, so an app playing a video through AVPlayer waits on it: Sneaky Sasquatch's two intro
 //   videos kept the screen black for about 25 s.
+//   com.apple.nanoregistryd, com.apple.nanoregistrylaunchd: NanoRegistry. On the first boot of
+//   a Data volume profiled sets TCC overrides while SpringBoard waits for its migration, and
+//   tccd asks NanoRegistry for the paired devices: with the daemon gone tccd never answers,
+//   and the boot stays on the Apple logo (issue #43).
+//   com.apple.dasd: the Duet activity scheduler. PosterBoard makes its poster store (and with it
+//   the Home Screen's wallpaper) in a task dasd runs: without it a new Data volume has no
+//   wallpaper, ever.
+//   com.apple.assistantd: Siri's daemon. Without it the Spotlight app is told again and again
+//   that dictation's availability changed, and asks again each time: a processor kept busy
+//   for as long as iOS runs.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
+	"com.apple.nanoregistryd",
+	"com.apple.nanoregistrylaunchd",
+	"com.apple.dasd",
+	"com.apple.assistantd",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -415,9 +425,10 @@ func pruneLaunchdDoc(doc map[string]any) {
 	}
 }
 
-// iDroid's own daemons, which launchd takes from the job cache like the firmware's: the app
-// installer (guest/installer; the app puts its program into the root at every boot).
+// GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -451,7 +462,27 @@ func ensureOwnJobs(root string) error {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
 	want := installerJob()
-	if reflect.DeepEqual(lds[installerJobKey], want) {
+	changed := !reflect.DeepEqual(lds[installerJobKey], want)
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
+	const service = "com.apple.dnssd.service"
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if err == nil && services != nil {
+		job := map[string]any{
+			"Label":            "dev.idroid.dns",
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"UserName":         "mobile",
+			"MachServices":     map[string]any{service: true},
+		}
+		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
+		delete(services, service)
+		lds[dnsJobKey] = job
+	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
+		delete(lds, dnsJobKey)
+		services[service] = true
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
 	lds[installerJobKey] = want

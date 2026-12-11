@@ -88,12 +88,12 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
 int port_deallocate(uint32_t name);
 int port_mod_refs(uint32_t name, uint32_t right, int32_t delta);
+int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs);
 int port_insert_right(uint32_t name, uint32_t poly, uint32_t disposition);
 int port_move_member(uint32_t member, uint32_t after);   // after = 0: remove from its set
 int port_insert_member(uint32_t name, uint32_t pset);
 int port_extract_member(uint32_t name, uint32_t pset);
 int port_type(uint32_t name, uint32_t* type);
-int port_get_refs(uint32_t name, uint32_t right, uint32_t* refs);
 int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint32_t notify,
                               uint32_t disposition, uint32_t* previous);
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);
@@ -117,7 +117,14 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 // Sends a message the kernel built (a MIG reply, a notification, a timer expiry) to
 // `port_name` in the task's space with `disposition` (MOVE_SEND_ONCE, ...). `msg` is a
 // complete message with header; port descriptors carry names in the task's space.
-uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size);
+uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
+                     uint64_t reply_notifier = 0);
+
+// Create the initial notifier right in the kernel. kernel_send transfers it with
+// the registration reply. The watcher holds a weak key.
+uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node);
+void io_interest_cancel(uint64_t key);
+bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);

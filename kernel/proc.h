@@ -42,6 +42,8 @@ trap::Sys getppid();
 // The guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
 int32_t ppid_of(int32_t pid);
+// iDroid currently runs all guest processes in launchd's process group.
+inline constexpr int32_t kProcessGroup = 1;
 // The task index of a live process (-1: none or exited).
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
@@ -61,8 +63,8 @@ Cred& cred();
 // The calling thread's explicit override (false, without touching out, if none).
 bool thread_identity(Cred* out);
 // Darwin KAUTH_UID_NONE/KAUTH_GID_NONE (-101), distinct from the -1 used by setreuid.
-inline constexpr uint32_t kNoIdentity = 0xffffff9bu;
-// settid: the calling thread takes uid/gid as its identity, or with uid kNoIdentity goes
+inline constexpr uint32_t kAuthIdNone = 0xffffff9bu;
+// settid: the calling thread takes uid/gid as its identity, or with uid kAuthIdNone goes
 // back to the process's (gid is ignored). Errno-style result: 0, or EPERM (not the
 // superuser, already assuming one, or nothing to go back from).
 int assume_identity(uint32_t uid, uint32_t gid);
@@ -85,6 +87,15 @@ void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
+// An exited one stays in the table until its parent reaps it.
+struct Info {
+  char comm[17];  // the executable's name (p_comm)
+  int32_t ppid;
+  Cred cred;
+  bool exited;
+};
+bool info_of_pid(int32_t pid, Info* out);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);

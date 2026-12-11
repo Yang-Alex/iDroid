@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Keep Java/JNI namespaces stable while giving a development APK its own identity."""
 import os
 import re
@@ -17,6 +19,12 @@ root.set('package', package)
 application = root.find('application')
 if 'IDROID_APP_LABEL' in os.environ:
     application.set(f'{{{ANDROID}}}label', os.environ['IDROID_APP_LABEL'])
+for node in application.iter():
+    for field in ['authorities', 'taskAffinity']:
+        key = f'{{{ANDROID}}}{field}'
+        value = node.get(key)
+        if value and value.startswith(original + '.'):
+            node.set(key, package + value[len(original):])
 for name in ['activity', 'service', 'receiver', 'provider', 'activity-alias']:
     for node in application.findall(name):
         for field in ['name', 'targetActivity']:
@@ -24,10 +32,12 @@ for name in ['activity', 'service', 'receiver', 'provider', 'activity-alias']:
             value = node.get(key)
             if value and value.startswith('.'):
                 node.set(key, original + value)
-for env, attr in [('IDROID_VERSION_CODE', 'versionCode'), ('IDROID_VERSION_NAME', 'versionName')]:
-    if env in os.environ:
-        value = os.environ[env]
-        if attr == 'versionCode' and (not value.isdigit() or not 0 < int(value) <= 2100000000):
-            raise SystemExit('IDROID_VERSION_CODE must be between 1 and 2100000000')
-        root.set(f'{{{ANDROID}}}{attr}', value)
 tree.write(sys.argv[1], encoding='utf-8', xml_declaration=True)
+
+if len(sys.argv) > 2:
+    shortcuts = os.path.join(sys.argv[2], 'xml', 'shortcuts.xml')
+    if os.path.isfile(shortcuts):
+        doc = ET.parse(shortcuts)
+        for node in doc.iter('intent'):
+            node.set(f'{{{ANDROID}}}targetPackage', package)
+        doc.write(shortcuts, encoding='utf-8', xml_declaration=True)
