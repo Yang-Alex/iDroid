@@ -1,12 +1,15 @@
 #!/bin/sh
-# The opt-in guest Camera foreground bridge, separate from AVFoundation emulation.
-set -e
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
 cd "$(dirname "$0")/.."
-O=build/guest-camera
-mkdir -p "$O"
-xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g -Wall -Wextra \
-  -fobjc-arc -dynamiclib -framework Foundation -framework UIKit -framework Photos \
-  -install_name /private/var/idroid/iDroidCameraBridge.dylib \
-  tools/guestcamera/bridge.m tools/guestcamera/photo-import.m -o "$O/iDroidCameraBridge.dylib"
-codesign -f -s - "$O/iDroidCameraBridge.dylib"
-ls -l "$O/iDroidCameraBridge.dylib"
+out=build/camera/ISP.mediacapture
+mkdir -p build/camera
+# cameracaptured loads Core Media, CMCapture and CMCaptureDevice before the ISP factory.
+xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 \
+    -dynamiclib -Wl,-not_for_dyld_shared_cache -fno-objc-arc -fno-objc-msgsend-selector-stubs -framework Foundation -framework CoreMedia -framework CoreVideo \
+    -framework Accelerate -framework CoreFoundation -framework VideoToolbox -Wl,-U,_BWCMSampleBufferCreateCopyWithNewPixelBuffer \
+    -Wl,-U,_CMBaseObjectGetDerivedStorage,-U,_CMDerivedObjectCreate \
+    -Wl,-U,_FigCaptureDeviceGetClassID,-U,_FigCaptureStreamGetClassID \
+    -Wl,-install_name,/System/Library/MediaCapture/ISP.mediacapture \
+    guest/camera/provider.m guest/camera/preview-layer.m -o "$out"
+codesign -fs - "$out"

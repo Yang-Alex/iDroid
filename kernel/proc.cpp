@@ -5,6 +5,7 @@
 #include "battery.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
 
@@ -49,8 +50,10 @@ constexpr int kMaxProcs = 512;
 pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
+  hostlink::volume_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   errno = saved_errno;
@@ -176,6 +179,7 @@ char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra
   return r;
 }
 
+// Strip the retired external-camera bridge from environments inherited from an older boot.
 constexpr const char kCameraBridge[] = "/private/var/idroid/iDroidCameraBridge.dylib";
 constexpr const char kSafariDiagnostics[] = "/private/var/idroid/iDroidSafariDiagnostics.dylib";
 constexpr const char kInsertLibraries[] = "DYLD_INSERT_LIBRARIES=";
@@ -189,10 +193,9 @@ void free_strings(char** strings) {
 // Copies envp while scoping our injected libraries to their exact executables. An inherited entry
 // must be removed from helpers before dyld loads it (the constructor's bundle-ID
 // check alone would still load UIKit into every child). Other libraries keep order.
-char** camera_exec_environment(const char* const* source, int count, bool inject,
-                               const char* diagnostic_library = nullptr) {
-  const char* library = inject ? kCameraBridge : diagnostic_library;
-  inject = library != nullptr;
+char** scoped_exec_environment(const char* const* source, int count,
+                               const char* library = nullptr) {
+  const bool inject = library != nullptr;
   const size_t library_length = library ? strlen(library) : 0;
   char** result = static_cast<char**>(calloc(static_cast<size_t>(count) + 2, sizeof(char*)));
   if (!result) return nullptr;
@@ -348,8 +351,6 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
   char bridge_host[path::kMax];
-  bool camera_bridge = strcmp(path_buf, "/Applications/Camera.app/Camera") == 0 &&
-      path::resolve(kCameraBridge, true, bridge_host) == 0 && access(bridge_host, R_OK) == 0;
   bool safari_diagnostics = false;
   if (strcmp(path_buf, "/Applications/MobileSafari.app/MobileSafari") == 0 && only_matches(path_buf)) {
     for (int i = 0; i < g_nguest_env; ++i)
@@ -358,7 +359,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
         path::resolve(kSafariDiagnostics, true, bridge_host) == 0 && access(bridge_host, R_OK) == 0;
   }
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = camera_exec_environment(envp_in, nenv, camera_bridge,
+  char** envp = scoped_exec_environment(envp_in, nenv,
                                        safari_diagnostics ? kSafariDiagnostics : nullptr);
   if (!argv || !envp) exec_out_of_memory(argv, envp);
   for (int i = 0; i < argc; ++i) {
@@ -379,7 +380,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
   gpu::reset();
-  loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+  loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
@@ -629,7 +630,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (pa) {
     int count;
     memcpy(&count, reinterpret_cast<uint8_t*>(pa) + 4, 4);
-    for (int i = 0; i < count && i < 64; ++i) {
+    for (int i = 0; i < count && i < 4096; ++i) {  // a job with many services has hundreds (watch ports)
       const uint8_t* act = reinterpret_cast<const uint8_t*>(pa) + 8 + i * 24;
       int type, which;
       uint32_t port;
@@ -869,7 +870,9 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->persona : kNoPersona;
+  if (!p) return kNoPersona;
+  if (p->persona == kNoPersona && !identity::phone()) return kSystemPersona;
+  return p->persona;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {

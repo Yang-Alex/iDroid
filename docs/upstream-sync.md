@@ -59,7 +59,7 @@ surface ownership, display refresh requests, and GPU shutdown/cache quiescing.
 
 The remaining dev extensions include:
 
-- The independent APK identity, Android camera bridge, floating navigation, and private
+- The independent APK identity, floating navigation, and private
   DNS-SD endpoint. Build-time identity rewriting also covers upstream's settings shortcut,
   log provider authority and settings task affinity; Java/JNI class names stay unchanged.
 - Full socket/ancillary and NECP metadata handling. The default interface uses upstream's
@@ -70,7 +70,17 @@ The remaining dev extensions include:
   aliases; the 128 GiB guest reservation with its protected commpage and nesting regions.
 - The GPU features and performance work described in [gpu/README.md](../gpu/README.md).
   The main and dev shader changes share a new cache identity (artifact 627, semantics
-  2430, runtime 2601), so artifacts from either pre-merge branch are rebuilt.
+  2431, runtime 2602), so artifacts from either pre-merge branch are rebuilt.
+
+The native Camera2 ISP provider from main replaces dev's external camera activity and
+Camera.app injection. FP16 panel scanout replaces the old host-only framebuffer fallback.
+Semaphore errors follow main's new XNU ABI records, while shared object ownership and
+waiter lifetime remain in dev's shared semaphore implementation. Motion, volume, rotation,
+timezone, boot diagnostics, installer and experimental watch support follow main.
+
+The GPU two-subpass load/input ordering is selected by render-pass shape on every device,
+using upstream's compatibility constraints (single-sample, multiple own-input colors and
+no resolves). No driver identity switch is needed; the existing one-path guard stays active.
 
 The user-facing README follows main's structure. Keep local setup and feature notes in
 [dev-branch.md](dev-branch.md), and technical contracts in the relevant subsystem docs.
@@ -82,6 +92,7 @@ A host-side integration check needs the configured toolchains:
 ```sh
 scripts/build.sh
 scripts/build-guest.sh
+scripts/test-abi.sh xnu
 (cd tools/fwprep && go test ./...)
 python3 tests/host/gpu_patch_layer.py
 python3 tests/host/apk_identity.py
@@ -98,3 +109,10 @@ app, run `IDROID_TARGET=app scripts/test-guest.sh`, and check a cold boot plus S
 Photos, camera and Back/Home gestures. Host builds and unit tests do not establish those
 on-device results. Turnip's `scripts/build-gpu.sh driver` has additional prerequisites in
 [gpu/README.md](../gpu/README.md).
+
+The 7e59fc3 integration was checked on macOS 27.3 (26C5056a). Seven XNU ABI
+programs match their upstream records. `setattrlist` differs only for the two attempts
+to change another owner's `/private/var`: this Mac returns EPERM (1), while the kept
+records say EACCES (13). The records and ikernel's answers were left unchanged;
+this is a host observation, not an ikernel runtime test. Check it again on the CI Mac
+and on the target guest rather than replacing the baseline from this host alone.

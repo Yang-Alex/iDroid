@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the real proc.cpp camera environment helper, including malloc failures."""
+"""Compile the real proc.cpp scoped environment helper, including malloc failures."""
 import pathlib
 import subprocess
 import tempfile
@@ -34,7 +34,7 @@ suffix = r'''
 static void check(std::vector<const char*> input, bool inject, std::vector<std::string> expected,
                   const char* diagnostic = nullptr) {
   allocations=0; fail_after=-1;
-  char** output = camera_exec_environment(input.data(), static_cast<int>(input.size()), inject, diagnostic);
+  char** output = scoped_exec_environment(input.data(), static_cast<int>(input.size()), inject ? kSafariDiagnostics : diagnostic);
   assert(output);
   for(size_t i=0;i<expected.size();++i) assert(output[i] && output[i]==expected[i]);
   assert(output[expected.size()]==nullptr);
@@ -43,13 +43,13 @@ static void check(std::vector<const char*> input, bool inject, std::vector<std::
   assert(live==0);
   for(int failure=0;failure<total;++failure) {
     allocations=0; fail_after=failure;
-    output=camera_exec_environment(input.data(), static_cast<int>(input.size()), inject, diagnostic);
+    output=scoped_exec_environment(input.data(), static_cast<int>(input.size()), inject ? kSafariDiagnostics : diagnostic);
     assert(output==nullptr);
     assert(live==0);
   }
 }
 int main() {
-  const std::string ours=kCameraBridge;
+  const std::string ours=kSafariDiagnostics;
   const std::string key=kInsertLibraries;
   check({},false,{});
   check({},true,{key+ours});
@@ -72,6 +72,9 @@ int main() {
   check({},false,{diagnostic},kSafariDiagnostics);
   check({diagnostic.c_str()},false,{});
   check({diagnostic.c_str()},true,{own});
+  const std::string retired=key+kCameraBridge;
+  check({retired.c_str()},false,{});
+  check({retired.c_str()},true,{own});
   check({own.c_str()},false,{diagnostic},kSafariDiagnostics);
   check({"DYLD_INSERT_LIBRARIES=/a.dylib"},false,
         {key+"/a.dylib:"+kSafariDiagnostics},kSafariDiagnostics);

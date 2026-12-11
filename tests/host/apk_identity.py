@@ -30,7 +30,6 @@ with tempfile.TemporaryDirectory(prefix='idroid-identity-') as scratch:
         activities = {node.get(ANDROID + 'name'): node for node in application.findall('activity')}
         settings = activities['dev.idroid.panel.SettingsActivity']
         assert settings.get(ANDROID + 'taskAffinity') == package + '.settings'
-        assert 'dev.idroid.panel.CameraCaptureActivity' in activities
         intent = ET.parse(resources / 'xml/shortcuts.xml').find('shortcut/intent')
         assert intent.get(ANDROID + 'targetPackage') == package
         assert intent.get(ANDROID + 'targetClass') == 'dev.idroid.panel.SettingsActivity'

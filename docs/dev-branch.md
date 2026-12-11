@@ -120,7 +120,7 @@ for link-time Metal ABI validation. Vulkan's physical dual-source limit stays
 unchanged. This permits Safari's XR10 composition pipeline without exporting its
 unused auxiliary targets. On-device checks cover visible multilingual HTTP and
 fresh HTTPS pages, scrolling, and the floating Back/Home controls. Compiled
-artifacts use format 627 and semantics 2430 (runtime 2601); first use rebuilds older
+artifacts use format 627 and semantics 2431 (runtime 2602); first use rebuilds older
 shader caches.
 
 The scroll-crash candidate also prunes writes to absent format channels (for example,
@@ -135,11 +135,9 @@ The app sets `ASL_DISABLE=1` for the initial launchd process to avoid
 libplatform's duplicate-ASL-initialization assertion once real Unix sockets are
 available. Kernel stdout/stderr diagnostics remain in `files/ikernel.log`.
 
-Camera.app's foreground entry opens a clearly labelled Android Camera2 bridge
-with real front/rear preview and an explicit shutter. Each new JPEG is saved
-under `files/camera/`, copied to iOS's `Media/iDroidCamera`, and queued for
-Camera.app to import through PhotoKit. Existing photos are not scanned or
-overwritten; persistent request outcomes prevent duplicate imports. This is
-a host camera interface, not an emulated Apple ISP/AVFoundation device. The
-bridge is built by `scripts/build-camera.sh`, included by the development APK
-build, and requests Android camera permission only when opened.
+Camera uses upstream's native ISP provider and Android Camera2 stream (`guest/camera/`).
+The former external Android camera activity and automatic Camera.app injection are retired;
+only the native provider is packaged by `scripts/build-camera.sh`. Existing saved photos
+are left in place. The app asks for Android camera permission when the guest opens a camera.
+See [the provider contract](../guest/camera/README.md) for support and limits. The integrated
+camera path still needs device validation.
